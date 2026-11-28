@@ -1,19 +1,46 @@
-"""승인 범위 규칙: 규칙마다 통과·차단·경계, 줄이는 주문, 모르는 값."""
+"""승인 범위 규칙: 규칙마다 통과·차단·경계, 줄이는 주문, 모르는 값.
+
+선물 주문은 A016C000(코스피200 F 202612), 옵션 주문은 B016C725(코스피200 C 202612 725.0, 승수
+250000, 상한가 103.25)이다. 옵션 기본 주문은 2.00 지정가 매수 1계약(프리미엄 50만 원).
+"""
 
 from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 
 import pytest
-from builders import NOW, SYMBOL, order, position
+from builders import (
+    NOW,
+    OPTION,
+    SYMBOL,
+    contract,
+    option_instrument,
+    option_order,
+    order,
+    position,
+)
 
-from nh_mcp.domain import OrderRequest, RunSnapshot, ScopeInput, StrategyScope
+from nh_mcp.domain import (
+    ComboContext,
+    ComboPlan,
+    ComboRequest,
+    Contract,
+    Leg,
+    OptionScope,
+    OrderRequest,
+    RunSnapshot,
+    ScopeInput,
+    StrategyScope,
+    Unbounded,
+)
 from nh_mcp.guard.strategy_scope import (
     SCOPE_DAILY_LOSS,
     SCOPE_DAILY_ORDERS,
     SCOPE_EXPIRED,
     SCOPE_MODE,
+    SCOPE_OPTION_SELL,
     SCOPE_POSITION,
+    SCOPE_PREMIUM,
     SCOPE_QUANTITY,
     SCOPE_SYMBOL,
     evaluate_scope,
@@ -24,10 +51,12 @@ OTHER = "A656C000"
 # 1회 2계약, 최대 3계약, 하루 5번, 손실 30만 원, 내일 이 시각 만료.
 SCOPE = StrategyScope(2, 3, 5, Decimal("300000"), NOW + timedelta(days=1), "hold", "auto")
 LOSS_HIT = Decimal("-300000")
+FUTURE = contract()
+CALL = option_instrument().contract
 
 
 def run(**changes: object) -> RunSnapshot:
-    base = RunSnapshot("run-1", SCOPE, frozenset({SYMBOL}), 0, 0, Decimal("0"))
+    base = RunSnapshot("run-1", SCOPE, frozenset({SYMBOL}), 0, 0, Decimal("0"), Decimal("0"))
     return replace(base, **changes)
 
 
@@ -37,8 +66,9 @@ def rule(
     now: datetime = NOW,
     **changes: object,
 ) -> str | None:
-    """이 주문·보유·시각에 run(**changes)로 돌린 결과의 규칙 이름(통과면 None)."""
-    return evaluate_scope(ScopeInput(run(**changes), order_ or order(), position_, now)).rule
+    """이 선물 주문·보유·시각에 run(**changes)로 돌린 결과의 규칙 이름(통과면 None)."""
+    inp = ScopeInput(run(**changes), order_ or order(), position_, now, FUTURE)
+    return evaluate_scope(inp).rule
 
 
 def scope(**changes: object) -> StrategyScope:
@@ -54,7 +84,7 @@ def sell(quantity: int = 1) -> OrderRequest:
 
 
 def test_an_order_inside_the_scope_passes() -> None:
-    decision = evaluate_scope(ScopeInput(run(), order(), 0, NOW))
+    decision = evaluate_scope(ScopeInput(run(), order(), 0, NOW, FUTURE))
 
     assert (decision.rule, decision.message) == (None, "")
 
@@ -81,8 +111,13 @@ def test_expiry_boundary(now: datetime, blocked: bool) -> None:
     assert rule(now=now) == (SCOPE_EXPIRED if blocked else None)
 
 
-def test_expiry_also_blocks_a_closing_order() -> None:
-    assert rule(sell(), position_=1, now=SCOPE.expires_at) == SCOPE_EXPIRED
+def test_after_expiry_a_closing_order_passes_and_an_increasing_one_is_blocked() -> None:
+    # 만료 시각에 시작한 정리(on_expiry=liquidate)가 막히지 않아야 한다.
+    after = SCOPE.expires_at + timedelta(minutes=1)
+    assert rule(sell(), position_=1, now=SCOPE.expires_at) is None
+    assert rule(buy(2), position_=-2, now=after) is None
+    assert rule(sell(), position_=0, now=SCOPE.expires_at) == SCOPE_EXPIRED
+    assert rule(sell(2), position_=1, now=after) == SCOPE_EXPIRED  # 0을 넘어 뒤집으면 늘린다
 
 
 @pytest.mark.parametrize(
@@ -129,7 +164,7 @@ def test_position_boundary_counts_the_position_and_the_runs_resting_orders(
 
 
 def test_the_position_message_shows_the_sum() -> None:
-    inp = ScopeInput(run(resting_qty=1), buy(2), 1, NOW)
+    inp = ScopeInput(run(resting_qty=1), buy(2), 1, NOW, FUTURE)
 
     decision = evaluate_scope(inp)
 
@@ -138,7 +173,7 @@ def test_the_position_message_shows_the_sum() -> None:
         "이 전략의 최대 포지션 3계약을 넘습니다. "
         "보유와 이 전략의 미체결 +2, 이번 주문 +2, 합계 +4계약."
     )
-    short = evaluate_scope(ScopeInput(run(), sell(2), -2, NOW))
+    short = evaluate_scope(ScopeInput(run(), sell(2), -2, NOW, FUTURE))
     assert "+2" not in short.message
     assert "합계 -4계약" in short.message
 
@@ -212,7 +247,7 @@ def test_a_resting_closing_order_leaves_nothing_more_to_close() -> None:
 def test_rules_run_in_order_and_stop_at_the_first_block(
     changes: dict[str, object], first: str
 ) -> None:
-    assert evaluate_scope(ScopeInput(run(**changes), order(), 0, NOW)).rule == first
+    assert evaluate_scope(ScopeInput(run(**changes), order(), 0, NOW, FUTURE)).rule == first
 
 
 def test_net_position_is_buys_minus_sells_of_that_symbol() -> None:
@@ -222,3 +257,187 @@ def test_net_position_is_buys_minus_sells_of_that_symbol() -> None:
     assert net_position(rows, SYMBOL) == 2
     assert net_position([position("sell", 2)], SYMBOL) == -2
     assert net_position([], SYMBOL) == 0
+
+
+# ---- 옵션 항목(M7b) --------------------------------------------------------------------
+
+# 새 매도는 허용하지 않고, 하루 프리미엄 100만 원. 만료 때 정리한다.
+OPTIONS = OptionScope(sell=False, premium_daily=Decimal("1000000"))
+OPTION_SCOPE = replace(SCOPE, on_expiry="liquidate", options=OPTIONS)
+# 시장가 매수 1계약을 상한가 103.25로 센 프리미엄.
+AT_UPPER = Decimal("103.25") * 250000
+BOUGHT = "B016C720"
+VERTICAL = ComboContext(
+    ComboRequest(
+        "domestic",
+        (Leg(BOUGHT, "buy", Decimal("2.00")), Leg(OPTION, "sell", Decimal("1.00"))),
+        1,
+        Decimal(0),
+    ),
+    ComboPlan("debit_vertical", (0, 1), Decimal("1.00"), Decimal("1.00"), Decimal("250000")),
+)
+STRADDLE = ComboContext(
+    ComboRequest(
+        "domestic",
+        (Leg(OPTION, "sell", Decimal("1.50")), Leg("C016C725", "sell", Decimal("1.50"))),
+        1,
+        Decimal(0),
+    ),
+    ComboPlan("short_straddle", (0, 1), Decimal("-3.00"), Decimal("-3.00"), Unbounded()),
+)
+
+
+def option_run(**changes: object) -> RunSnapshot:
+    """옵션 항목을 승인받은 전략(종목 B016C725). 바꿀 것만 넘긴다."""
+    base: dict[str, object] = {"scope": OPTION_SCOPE, "symbols": frozenset({OPTION})}
+    return run(**(base | changes))
+
+
+def option_rule(
+    order_: OrderRequest | None = None,
+    position_: int = 0,
+    combo: ComboContext | None = None,
+    contract_: Contract = CALL,
+    now: datetime = NOW,
+    **changes: object,
+) -> str | None:
+    """option_run(**changes)의 옵션 주문 결과(통과면 None)."""
+    inp = ScopeInput(
+        option_run(**changes), order_ or option_order(), position_, now, contract_, combo
+    )
+    return evaluate_scope(inp).rule
+
+
+def option_sell(quantity: int = 1) -> OrderRequest:
+    return option_order(side="sell", quantity=quantity)
+
+
+def options(**changes: object) -> StrategyScope:
+    return replace(OPTION_SCOPE, options=replace(OPTIONS, **changes))
+
+
+def test_an_option_order_inside_the_option_scope_passes() -> None:
+    assert option_rule() is None
+
+
+def test_an_option_order_needs_the_option_items_of_the_scope_even_to_close() -> None:
+    assert option_rule(scope=SCOPE) == SCOPE_SYMBOL
+    assert option_rule(option_sell(), position_=1, scope=SCOPE) == SCOPE_SYMBOL
+
+
+@pytest.mark.parametrize(
+    ("order_", "position_", "resting", "blocked"),
+    [
+        (option_sell(), 0, 0, True),  # 보유 없는 새 매도
+        (option_sell(2), 1, 0, True),  # 보유 1에 매도 2: 매도 1 새 진입
+        (option_sell(), 1, -1, True),  # 되파는 매도가 이미 걸려 있어 이것은 새 매도
+        (option_sell(), 1, 0, False),  # 보유 콜을 되파는 청산
+        (option_order(), -1, 0, False),  # 판 콜을 되사는 청산
+        (option_order(), 0, 0, False),  # 새 매수는 이 규칙이 아니다
+    ],
+)
+def test_option_sell_off_blocks_only_new_option_sells(
+    order_: OrderRequest, position_: int, resting: int, blocked: bool
+) -> None:
+    assert option_rule(order_, position_, resting_qty=resting) == (
+        SCOPE_OPTION_SELL if blocked else None
+    )
+
+
+def test_option_sell_on_lets_a_new_option_sell_through() -> None:
+    assert option_rule(option_sell(), scope=options(sell=True)) is None
+
+
+def test_the_sell_leg_of_a_bounded_combo_passes_with_selling_off() -> None:
+    # 보호(사는 다리 보유)는 guard.risk의 combo_uncovered가 계좌에서 다시 센다.
+    assert option_rule(option_sell(), combo=VERTICAL) is None
+
+
+def test_a_sell_that_is_not_the_bounded_sell_leg_is_still_a_new_sell() -> None:
+    assert option_rule(option_sell(), combo=STRADDLE) == SCOPE_OPTION_SELL  # 한정되지 않는 묶음
+    other_leg = replace(option_sell(), symbol=BOUGHT)
+    other = option_rule(other_leg, combo=VERTICAL, symbols=frozenset({OPTION, BOUGHT}))
+    assert other == SCOPE_OPTION_SELL  # 묶음의 사는 다리 종목을 판다
+
+
+@pytest.mark.parametrize(
+    ("today", "price", "blocked"),
+    [
+        (Decimal("0"), Decimal("2.00"), False),
+        (Decimal("500000"), Decimal("2.00"), False),  # 50만 + 50만 = 100만: 딱 한도
+        (Decimal("500000.01"), Decimal("2.00"), True),
+        (Decimal("500000"), Decimal("2.01"), True),  # 50만 + 50.25만
+        (Decimal("1000000"), Decimal("0.01"), True),
+    ],
+)
+def test_premium_boundary_counts_todays_premium_and_this_order(
+    today: Decimal, price: Decimal, blocked: bool
+) -> None:
+    assert option_rule(option_order(price=price), premium_today=today) == (
+        SCOPE_PREMIUM if blocked else None
+    )
+
+
+def test_a_market_buy_counts_at_the_contracts_upper_limit() -> None:
+    market = option_order(type_="market")
+
+    assert option_rule(market, scope=options(premium_daily=AT_UPPER)) is None
+    assert option_rule(market, scope=options(premium_daily=AT_UPPER - 1)) == SCOPE_PREMIUM
+    unknown = replace(CALL, upper_limit=None)
+    assert option_rule(market, contract_=unknown, scope=options(premium_daily=AT_UPPER)) == (
+        SCOPE_PREMIUM
+    )
+
+
+def test_the_premium_message_shows_the_sum() -> None:
+    inp = ScopeInput(option_run(premium_today=Decimal("600000")), option_order(), 0, NOW, CALL)
+
+    decision = evaluate_scope(inp)
+
+    assert decision.rule == SCOPE_PREMIUM
+    assert decision.message == (
+        "이 전략의 하루 옵션 프리미엄 1000000원을 넘습니다. "
+        "오늘 이 전략의 매수(체결과 미체결) 600000 + 이번 주문 500000.00 = 1100000.00원."
+    )
+
+
+def test_unknown_premium_today_blocks_option_buys_only() -> None:
+    assert option_rule(premium_today=None) == SCOPE_PREMIUM
+    assert option_rule(option_order(), position_=-1, premium_today=None) is None  # 되사는 청산
+    assert option_rule(option_sell(), scope=options(sell=True), premium_today=None) is None
+
+
+def test_futures_orders_in_an_option_run_skip_the_option_rules() -> None:
+    # 흐름 종목(선물)은 옵션 항목과 상관없이 지금 규칙만 지난다.
+    both = option_run(symbols=frozenset({SYMBOL, OPTION}), premium_today=None)
+    for order_ in (sell(), buy()):
+        assert evaluate_scope(ScopeInput(both, order_, 0, NOW, FUTURE)).rule is None
+    assert rule(buy(), premium_today=None) is None
+
+
+def test_after_expiry_an_option_position_can_still_be_closed() -> None:
+    after = SCOPE.expires_at + timedelta(minutes=1)
+
+    assert option_rule(option_sell(), position_=1, now=after) is None
+    assert option_rule(option_order(), position_=-1, now=after) is None
+    assert option_rule(now=after) == SCOPE_EXPIRED
+
+
+@pytest.mark.parametrize(
+    ("order_", "changes", "first"),
+    [
+        (option_order(), {"scope": SCOPE, "resting_qty": None}, SCOPE_SYMBOL),
+        (option_sell(2), {"scope": replace(OPTION_SCOPE, quantity=1)}, SCOPE_QUANTITY),
+        (option_sell(), {"scope": replace(OPTION_SCOPE, max_position=0)}, SCOPE_OPTION_SELL),
+        (
+            option_order(),
+            {"scope": replace(OPTION_SCOPE, max_position=0), "premium_today": None},
+            SCOPE_POSITION,
+        ),
+        (option_order(), {"premium_today": None, "strategy_pnl": LOSS_HIT}, SCOPE_PREMIUM),
+    ],
+)
+def test_option_rules_run_in_order(
+    order_: OrderRequest, changes: dict[str, object], first: str
+) -> None:
+    assert evaluate_scope(ScopeInput(option_run(**changes), order_, 0, NOW, CALL)).rule == first

@@ -69,7 +69,7 @@ RUN_SCOPE = StrategyScope(2, 3, 5, Decimal("300000"), T0 + timedelta(days=1), "h
 
 def snapshot(**changes: object) -> RunSnapshot:
     """실행 중인 전략 "run-1"의 지금 모습. 바꿀 것만 넘긴다."""
-    base = RunSnapshot("run-1", RUN_SCOPE, frozenset({SYMBOL}), 0, 0, Decimal("0"))
+    base = RunSnapshot("run-1", RUN_SCOPE, frozenset({SYMBOL}), 0, 0, Decimal("0"), None)
     return replace(base, **changes)
 
 

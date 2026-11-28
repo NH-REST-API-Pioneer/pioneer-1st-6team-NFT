@@ -74,6 +74,19 @@ def test_advance_writes_the_state_reason_and_stop_time() -> None:
     assert (row.state, row.reason, row.stopped_at) == ("stopped", "daily_loss", LATER)
 
 
+def test_a_running_run_stops_for_a_partly_filled_combo_but_never_pauses_for_it() -> None:
+    conn, run = stored("running")
+
+    with pytest.raises(IllegalTransition):
+        check("running", "paused", "combo_partial")
+    with pytest.raises(IllegalTransition):
+        check("paused", "stopped", "combo_partial")
+    assert advance(conn, run, "stopped", "combo_partial", LATER) == "running"
+
+    row = strategy_runs.get(conn, run.user_id, run.run_id)
+    assert row is not None and (row.state, row.reason) == ("stopped", "combo_partial")
+
+
 def test_a_stopped_run_never_changes_again() -> None:
     conn, run = stored("running")
     advance(conn, run, "stopped", "user", LATER)

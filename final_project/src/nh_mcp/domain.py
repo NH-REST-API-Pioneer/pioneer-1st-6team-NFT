@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
-from typing import Literal, NewType
+from typing import Literal, NewType, cast
 
 # 한국은 서머타임이 없어 고정 오프셋으로 충분하다.
 KST = timezone(timedelta(hours=9))
@@ -82,6 +82,46 @@ class OptionSet:
     def __post_init__(self) -> None:
         if not self.kinds or self.strikes[0] > self.strikes[1]:
             raise ValueError("kinds는 하나 이상, 행사가는 아래 ≤ 위여야 합니다.")
+
+
+def strike_text(value: Decimal) -> str:
+    """행사가 문자열. 정규화해서 "745"와 "745.0"이 같게 쓴다."""
+    return format(value.normalize(), "f")
+
+
+def option_set_data(options: OptionSet) -> dict[str, JsonValue]:
+    """옵션 종목 묶음의 범위를 JSON 값으로. 백테스트 키, 확인 토큰, 실행 행이 모두 이 모양이다."""
+    low, high = options.strikes
+    return {
+        "expiry": options.expiry.isoformat(),
+        "strikes": [strike_text(low), strike_text(high)],
+        "kinds": [*sorted(options.kinds)],
+    }
+
+
+def parse_option_set(raw: object) -> OptionSet | None:
+    """`option_set_data`가 쓴 값을 다시 읽는다. 모양이 하나라도 다르면 None."""
+    if not isinstance(raw, dict):
+        return None
+    values = cast(dict[str, object], raw)
+    expiry, strikes, kinds = values.get("expiry"), values.get("strikes"), values.get("kinds")
+    if not (isinstance(expiry, str) and isinstance(strikes, list) and isinstance(kinds, list)):
+        return None
+    match cast(list[object], strikes):
+        case [str() as low_text, str() as high_text]:
+            pass
+        case _:
+            return None
+    names = cast(list[object], kinds)
+    picked: frozenset[OptionKind] = frozenset(k for k in ("call", "put") if k in names)
+    try:
+        low, high = Decimal(low_text), Decimal(high_text)
+        if not (low.is_finite() and high.is_finite()):
+            return None
+        options = OptionSet(date.fromisoformat(expiry), (low, high), picked)
+    except (ArithmeticError, ValueError):
+        return None
+    return options if option_set_data(options) == values else None
 
 
 type Side = Literal["buy", "sell"]
@@ -718,11 +758,28 @@ class SessionFailed:
 type OnLoss = Literal["liquidate", "hold"]
 # auto: 목표대로 주문한다. suggest: 제안만 하고 사용자가 확인한다.
 type StrategyMode = Literal["auto", "suggest"]
+# 승인 만료 시각에: 포지션을 정리하고 멈춘다 / 걸린 주문만 취소하고 멈춘다.
+type OnExpiry = Literal["liquidate", "hold"]
+
+
+@dataclass(frozen=True)
+class OptionScope:
+    """옵션 전략 승인 범위의 옵션 항목(M7b).
+
+    sell은 이 전략의 새 옵션 매도를 허용하는지다. 최대 손실이 한정된 묶음의 파는 다리는 이 값과
+    상관없이 나간다. premium_daily는 이 전략이 하루에 낼 옵션 매수 프리미엄 상한(원)이다.
+    """
+
+    sell: bool
+    premium_daily: Decimal
 
 
 @dataclass(frozen=True)
 class StrategyScope:
-    """전략을 돌리는 범위. 확인 토큰에 담기고, 실행 중에는 이 안에서만 움직인다."""
+    """전략을 돌리는 범위. 확인 토큰에 담기고, 실행 중에는 이 안에서만 움직인다.
+
+    options는 옵션 종목을 받는 전략에만 있다. 없으면 그 전략의 옵션 주문은 막힌다.
+    """
 
     quantity: int
     max_position: int
@@ -731,15 +788,19 @@ class StrategyScope:
     expires_at: datetime
     on_loss: OnLoss
     mode: StrategyMode
+    on_expiry: OnExpiry = "hold"
+    options: OptionScope | None = None
 
 
 @dataclass(frozen=True)
 class RunSnapshot:
     """실행 중인 전략의 지금 모습. 자동 주문 한 건마다 실행기가 채워 `place_auto`에 넘긴다.
 
-    symbols는 그 전략이 받는 흐름의 종목, resting_qty는 그 전략이 그 종목에 걸어 둔 미체결
-    (매수 +, 매도 -), orders_today는 오늘 그 전략이 낸 주문 수, strategy_pnl은 오늘 그 전략의
-    손익(실제 체결, 미청산은 마지막 가격 평가)이다. 모르는 값은 None이고, None이면 막는다.
+    symbols는 그 전략이 쓰는 종목 전부(흐름 종목과 켤 때 고른 옵션 종목), resting_qty는 그 전략이
+    그 종목에 걸어 둔 미체결(매수 +, 매도 -), orders_today는 오늘 그 전략이 낸 주문 수,
+    strategy_pnl은 오늘 그 전략의 손익(실제 체결, 미청산은 마지막 가격 평가)이다. premium_today는
+    오늘 그 전략의 옵션 매수 프리미엄(원): 체결한 매수와 걸어 둔 매수의 합이고, 시장가 매수는
+    상한가로 센다. 모르는 값은 None이고, None이면 막는다.
     """
 
     run_id: str
@@ -748,16 +809,24 @@ class RunSnapshot:
     resting_qty: int | None
     orders_today: int | None
     strategy_pnl: Decimal | None
+    premium_today: Decimal | None
 
 
 @dataclass(frozen=True)
 class ScopeInput:
-    """승인 범위 규칙이 보는 모든 것. position은 계좌에서 읽은 그 종목의 순포지션(매수 +)."""
+    """승인 범위 규칙이 보는 모든 것. position은 계좌에서 읽은 그 종목의 순포지션(매수 +).
+
+    contract는 주문 검사가 리스크 규칙에 넘긴 그 종목이다(상한가는 오늘 시세와 마스터 중 큰 값).
+    옵션인지와 이번 주문의 프리미엄을 여기서 읽는다. combo는 묶음의 다리일 때 그 묶음이고 한 종목
+    주문은 None이다(`RiskInput.combo`와 같다).
+    """
 
     run: RunSnapshot
     order: OrderRequest
     position: int
     now: datetime
+    contract: Contract
+    combo: ComboContext | None = None
 
 
 @dataclass(frozen=True)

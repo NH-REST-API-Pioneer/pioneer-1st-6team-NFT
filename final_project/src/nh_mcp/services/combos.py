@@ -6,6 +6,9 @@
   (`_progress`). 새 실행과 이어 하기는 같은 길이다. 남은 일은 지금 체결에서 나온다.
 - 사람 승인은 묶음 토큰 한 번이다. 토큰에는 묶음 id, 그때의 다리별 체결 수량과 다리 주문 수, 사람이
   본 경고가 묶인다. 구조·다리·가격·순서는 묶음 행(`store.combos`)에 있고 바뀌지 않는다.
+- 자동 묶음(`place_run`, M7b)은 실행 중인 전략이 낸다. 토큰과 승인 창이 없고(사람 승인은
+  `start_strategy` 한 번), 묶음 행에 그 실행을 남긴 뒤 `place`와 같은 다리 보내기(`_run`)를 탄다.
+  다리마다 `place_leg`가 그 실행의 승인 범위 규칙도 본다.
 - 사용자별 잠금은 다리 하나의 검사와 보냄 동안만 `OrderService`가 쥔다. 체결을 기다리거나 다시
   보내기 전에 쉬는 동안에는 쥐지 않는다. 같은 묶음의 두 실행은 묶음 행을 쥐는 것(lease)으로 막는다.
   다리를 보낼 때마다 `place_leg`가 잠금 안에서 기한을 늘리고, 보내기 바로 앞에서 아직 쥐고 있는지와
@@ -38,6 +41,7 @@ from nh_mcp.domain import (
     Leg,
     MaxLoss,
     OrderRequest,
+    RunSnapshot,
     Side,
     Structure,
     Unbounded,
@@ -287,11 +291,15 @@ class _Send:
 
 @dataclass
 class _Run:
-    """실행 하나. rows는 이 실행이 본 끝난 다리 주문의 내역 행(`order_no_key`로), held는 쥔 기한."""
+    """실행 하나. rows는 이 실행이 본 끝난 다리 주문의 내역 행(`order_no_key`로), held는 쥔 기한.
+
+    approved는 이 묶음을 승인한 것이다. 사람이 낸 묶음은 승인 창에서 본 경고, 자동 묶음은 실행기가
+    묶음을 내기 전에 채운 그 실행의 모습이다(`_leg_snapshot`이 다리마다 앞으로 당긴다).
+    """
 
     user_id: UserId
     spec: _Spec
-    warnings: list[str]
+    approved: list[str] | RunSnapshot
     rules: InstrumentRules | None
     rows: dict[str, OrderRow]
     held: datetime
@@ -591,6 +599,31 @@ def _leg_order(request: ComboRequest, send: _Send, price: Decimal) -> OrderReque
     return OrderRequest("domestic", leg.symbol, leg.side, "limit", send.quantity, price, "fak")
 
 
+def _leg_snapshot(spec: _Spec, base: RunSnapshot, progress: Progress) -> RunSnapshot:
+    """자동 묶음의 다음 다리를 볼 실행의 모습. base는 실행기가 묶음을 내기 전에 채운 것이다.
+
+    그 뒤 이 묶음이 낸 다리 주문(거부 포함)을 하루 주문 수에, 사는 다리의 체결 프리미엄(체결가,
+    승수, 수량의 곱)을 오늘 프리미엄에 더한다. 그래야 두 번째 다리와 다시 보내기가 첫 다리를 센다.
+    다리는 FAK라 걸려 남지 않아 미체결 수량은 그대로다. 모르는 값(None)은 그대로 모른다.
+    """
+    bought = sum(
+        (
+            done.paid * contract.multiplier
+            for done, leg, contract in zip(
+                progress.legs, spec.request.legs, spec.contracts, strict=True
+            )
+            if leg.side == "buy"
+        ),
+        Decimal(0),
+    )
+    orders_today, spent = base.orders_today, base.premium_today
+    return replace(
+        base,
+        orders_today=None if orders_today is None else orders_today + progress.sent,
+        premium_today=None if spent is None else spent + bought,
+    )
+
+
 def _loss_line(loss: MaxLoss) -> str:
     if isinstance(loss, Unbounded):
         return "최대 손실: 한정되지 않음(옵션 매도를 켠 사용자만 낼 수 있는 구조)."
@@ -769,26 +802,74 @@ class ComboService:
         except Exception as exc:
             self._audit(user_id, "combo.place", detail | failure(exc), started)
             raise
-        run: _Run | None = None
         try:
             run = await self._prepare(user_id, ticket, held)
-            stop = await self._run(run)
-            result = self._result(run, stop)
+        except BaseException as exc:
+            # 다리를 보내기 전에 끝났다(취소 포함). 쥔 것을 놓는다.
+            combos.release(self._conn, user_id, ticket.combo_id, held)
+            if isinstance(exc, Exception):
+                self._audit(user_id, "combo.place", detail | failure(exc), started)
+            raise
+        return await self._execute(run, detail, started)
+
+    async def place_run(
+        self, user_id: UserId, run: RunSnapshot, request: ComboRequest
+    ) -> ComboResult:
+        """실행 중인 전략의 묶음(M7b). 묶음 판정 → 묶음 행(run_id) → 쥐기 → `place`와 같은 다리들.
+
+        확인 토큰과 승인 창은 없다. 사람 승인은 `start_strategy` 승인 창 한 번이고 그 범위가
+        run.scope다. 다리마다 `place_leg`가 사용자 규칙과 함께 그 범위도 본다. 부르는 곳은 실행기
+        하나이고 허용 폭(slippage)이 0인 요청만 낸다. 묶음 판정에서 막히면 묶음 행을 넣지 않고
+        `RiskBlocked`다. 다리를 보내기 시작한 뒤에는 어디서 멈춰도 결과(상태와 멈춘 이유)다.
+        """
+        self._require_enabled()
+        started = time.perf_counter_ns()
+        detail: dict[str, JsonValue] = {"combo": _request_json(request), "run_id": run.run_id}
+        try:
+            contracts = await self._contracts(request)
+            combo = self._admitted(user_id, plan(request, contracts))
+            spec = _Spec(secrets.token_hex(8), request, combo, contracts)
+            rules = await self._products.rules_for(user_id, contracts[combo.sequence[1]])
+            now = self._clock()
+            row = Combo(
+                spec.combo_id,
+                user_id,
+                "domestic",
+                json.dumps(_request_json(request), sort_keys=True),
+                json.dumps(_plan_json(combo), sort_keys=True),
+                now,
+                run.run_id,
+            )
+            combos.insert(self._conn, row)
+            held = now + LEASE
+            if not combos.claim(self._conn, user_id, spec.combo_id, now, held):
+                raise RiskBlocked(COMBO_RUNNING, "방금 만든 묶음을 쥐지 못했습니다.")
         except Exception as exc:
             self._audit(user_id, "combo.place", detail | failure(exc), started)
             raise
+        detail["combo_id"] = spec.combo_id
+        return await self._execute(_Run(user_id, spec, run, rules, {}, held), detail, started)
+
+    # ---- 안쪽 -----------------------------------------------------------
+
+    async def _execute(self, run: _Run, detail: dict[str, JsonValue], started: int) -> ComboResult:
+        """쥔 묶음의 다리들을 보내고 결과를 감사 로그에 남긴다. 어떻게 끝나도 쥔 것을 놓는다."""
+        try:
+            stop = await self._run(run)
+            result = self._result(run, stop)
+        except Exception as exc:
+            self._audit(run.user_id, "combo.place", detail | failure(exc), started)
+            raise
         finally:
-            combos.release(self._conn, user_id, ticket.combo_id, held if run is None else run.held)
+            combos.release(self._conn, run.user_id, run.spec.combo_id, run.held)
         outcome: dict[str, JsonValue] = {
             "outcome": result.status,
             "stop": None if result.stop is None else result.stop.reason,
             "rule": None if result.stop is None else result.stop.rule,
             "filled": [leg.filled for leg in result.legs],
         }
-        self._audit(user_id, "combo.place", detail | outcome, started)
+        self._audit(run.user_id, "combo.place", detail | outcome, started)
         return result
-
-    # ---- 안쪽 -----------------------------------------------------------
 
     def _require_enabled(self) -> None:
         if not orders_allowed(ENV, self._orders_enabled):
@@ -967,7 +1048,7 @@ class ComboService:
                     return ComboStop("price_out_of_range")
                 tries += 1
                 price = limit
-            stop = await self._send(run, send, progress.sent, price)
+            stop = await self._send(run, send, progress, price)
             if stop is not None:
                 return stop
 
@@ -990,22 +1071,28 @@ class ComboService:
             return best.bid is not None and best.bid >= limit
         return best.ask is not None and best.ask <= limit
 
-    async def _send(self, run: _Run, send: _Send, sent: int, price: Decimal) -> ComboStop | None:
+    async def _send(
+        self, run: _Run, send: _Send, progress: Progress, price: Decimal
+    ) -> ComboStop | None:
         """다리 주문 하나를 보내고 끝날 때까지 본다. 보내지 못했으면 그 이유.
 
-        sent는 이 실행이 본 다리 주문 수다. `place_leg`가 잠금 안에서 쥔 기한을 늘리고, 보내기
-        바로 앞에서 아직 쥐고 있는지와 다리 주문 수를 본다. 잃었으면 `lease_lost`다. 늘린 기한은
-        먼저 적어 둔다. 늘리지 못했으면 이 실행의 것이 아니라 놓을 것도 없다.
+        progress는 이 실행이 본 진행이다. `place_leg`가 잠금 안에서 쥔 기한을 늘리고, 보내기 바로
+        앞에서 아직 쥐고 있는지와 다리 주문 수(progress.sent)를 본다. 잃었으면 `lease_lost`다. 늘린
+        기한은 먼저 적어 둔다. 늘리지 못했으면 이 실행의 것이 아니라 놓을 것도 없다. 자동 묶음은 그
+        진행까지 센 실행의 모습으로 승인 범위를 본다(`_leg_snapshot`).
 
         끝났는지 모르게 된 주문(응답 없음, 기다리는 한도를 넘김)은 진행에서 unresolved로 남고,
         `_run`이 그것을 보고 멈춘다.
         """
-        claim = LegClaim(run.spec.combo_id, run.held, sent, self._clock() + LEASE)
+        claim = LegClaim(run.spec.combo_id, run.held, progress.sent, self._clock() + LEASE)
         run.held = claim.until
         order = _leg_order(run.spec.request, send, price)
+        approved = run.approved
+        if isinstance(approved, RunSnapshot):
+            approved = _leg_snapshot(run.spec, approved, progress)
         try:
             stored = await self._orders.place_leg(
-                run.user_id, claim, run.spec.combo, order, run.warnings
+                run.user_id, claim, run.spec.combo, order, approved
             )
         except Exception as exc:
             stop = _stop_for(exc)

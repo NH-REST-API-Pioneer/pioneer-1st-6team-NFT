@@ -174,6 +174,21 @@ def test_contract_covers_option_backtests(serve: Serve) -> None:
     assert "옵션·해외 없음" not in text
 
 
+def test_contract_covers_option_auto_runs(serve: Serve) -> None:
+    """M7b: 만료 정리 필수, 옵션 봉 받기, 사는 주문 먼저, 자동 묶음의 한쪽 체결 되돌리기."""
+    text = contract(serve)
+    for needed in (
+        'on_expiry="liquidate"',
+        "기다리지 않는다",
+        "사는 주문이 먼저",
+        "FAK",
+        "combo_partial",
+    ):
+        assert needed in text, needed
+    # M7b 전 문구("옵션 전략은 아직 자동 실행하지 못한다", "백테스트만")가 남지 않는다.
+    assert "아직 자동 실행하지" not in text and "백테스트만" not in text
+
+
 def test_contract_stays_short_enough_to_read_before_every_strategy(serve: Serve) -> None:
     # 옵션 절(M7a)을 더해 7KiB에서 10KiB로 늘렸다.
     assert len(contract(serve).encode()) <= 10 * 1024

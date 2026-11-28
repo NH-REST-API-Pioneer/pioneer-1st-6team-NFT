@@ -7,7 +7,7 @@ from pathlib import Path
 
 from nh_mcp.domain import Output, SessionFailed, StrategyEvent, Target, TickEvent
 from nh_mcp.realtime.feed import FeedGap
-from nh_mcp.store import ticks
+from nh_mcp.store import strategy_runs, ticks
 from nh_mcp.store.ticks import Sub
 
 from .rig import SYMBOL, T0, Rig, held, scope
@@ -77,6 +77,34 @@ def test_expiry_stops_the_run_at_the_expiry_time(tmp_path: Path) -> None:
 
     assert state(rig, run_id) == ("stopped", "expired")
     assert rig.row(run_id).stopped_at == until
+
+
+def test_a_futures_run_that_holds_at_expiry_keeps_the_position_and_cancels_resting_orders(
+    tmp_path: Path,
+) -> None:
+    """on_expiry 기본값 hold(M4b 그대로): 만료에 정리 주문을 내지 않고 걸린 지정가 매도만 취소한다.
+    남은 1계약은 stop 기록에 보인다."""
+    rig = rig_at(tmp_path, {0: Target(1), 1: Target(0, Decimal("781.00"))})
+    publish_minutes(rig, ["780.00"] * 3)
+    until = after_minute(1)
+
+    async def scenario() -> str:
+        run_id = await start(rig, run_scope=scope(expires_at=until))
+        await rig.timer.run_until(after_minute(2))
+        await rig.runner.shutdown()
+        return run_id
+
+    run_id = asyncio.run(scenario())
+
+    assert state(rig, run_id) == ("stopped", "expired")
+    assert rig.row(run_id).stopped_at == until
+    bought, resting = rig.exchange.placed
+    assert (bought.side, resting.side, resting.kind) == ("buy", "sell", "limit")
+    assert len(rig.exchange.order_requests()) == 2
+    assert resting.cancelled
+    assert held(rig) == 1
+    [stop] = [e for e in strategy_runs.events(rig.conn, rig.user, run_id) if e.kind == "stop"]
+    assert stop.detail["positions"] == {SYMBOL: 1}
 
 
 def test_daily_orders_stop_after_the_last_allowed_order(tmp_path: Path) -> None:

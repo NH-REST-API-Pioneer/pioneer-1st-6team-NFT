@@ -35,6 +35,7 @@ CODE = "def on_event(event, ctx):\n    return None\n"
 DAY = {SYMBOL: ["day"]}
 PRICES = [("780.00", "781.00"), ("782.00", "779.50"), ("779.00", "783.25"), ("784.00", "786.00")]
 EXPIRES = (T0 + timedelta(days=2)).astimezone(KST).isoformat(timespec="seconds")
+DECEMBER: dict[str, Any] = {"expiry": "2026-12-10", "strikes": ["750", "755"], "kinds": ["call"]}
 SCOPE: dict[str, Any] = {
     "quantity": 1,
     "max_position": 2,
@@ -144,8 +145,12 @@ def test_preview_strategy_is_listed_with_orders_on(serve: Serve) -> None:
     assert "backtest_strategy" in tool.description
     assert set(tool.input_schema["properties"]) == {"strategy", "scope", "market"}
     draft = tool.input_schema["properties"]["strategy"]
-    assert set(draft["properties"]) == {"code", "params", "streams", "model"}
+    assert set(draft["properties"]) == {"code", "params", "streams", "model", "options"}
     assert set(draft["required"]) == {"code", "streams"}
+    # 옵션 전략의 칸(M7b)은 빼도 된다. 빼면 만료 때 유지, 옵션 항목 없음이다.
+    scope = tool.input_schema["properties"]["scope"]
+    assert {"on_expiry", "options"} <= set(scope["properties"])
+    assert not {"on_expiry", "options"} & set(scope["required"])
 
 
 def test_end_to_end_backtest_then_preview(serve: Serve) -> None:
@@ -234,6 +239,15 @@ def test_unknown_symbol_is_invalid(serve: Serve) -> None:
         preview_args(strategy=strategy(code="")),
         preview_args(strategy=strategy(params={"band": 0.02})),
         preview_args(market="overseas"),
+        # 옵션 항목(M7b). 모양은 도구가, 옵션 범위와의 짝은 서비스가 본다.
+        preview_args(scope=SCOPE | {"on_expiry": "later"}),
+        preview_args(scope=SCOPE | {"options": {"sell": "true", "premium_daily": "1"}}),
+        preview_args(scope=SCOPE | {"options": {"sell": 1, "premium_daily": "1"}}),
+        preview_args(scope=SCOPE | {"options": {"sell": False, "premium_daily": "0"}}),
+        preview_args(scope=SCOPE | {"options": {"sell": False, "premium_daily": "1e6"}}),
+        # 옵션 범위가 없는 선물 전략은 옵션 항목을 받지 않는다.
+        preview_args(scope=SCOPE | {"options": {"sell": False, "premium_daily": "1"}}),
+        preview_args(strategy=strategy(options=DECEMBER | {"strikes": ["755", "750"]})),
     ],
 )
 def test_bad_input_is_invalid(serve: Serve, arguments: dict[str, Any]) -> None:
@@ -244,6 +258,38 @@ def test_bad_input_is_invalid(serve: Serve, arguments: dict[str, Any]) -> None:
     assert result["ok"] is False, result
     assert result["error"]["code"] == "INVALID_INPUT"
     assert world.conn.execute("SELECT COUNT(*) FROM confirm_tokens").fetchone() == (0,)
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        preview_args(scope=SCOPE | {"options": {"sell": False}}),
+        preview_args(scope=SCOPE | {"options": {"sell": False, "premium_daily": "1", "x": 1}}),
+        preview_args(strategy=strategy(options=DECEMBER | {"extra": 1})),
+    ],
+)
+def test_option_fields_are_exact(serve: Serve, arguments: dict[str, Any]) -> None:
+    """옵션 항목과 옵션 범위는 모르는 칸을 버리지 않고 거절한다. 빠진 칸도 거절한다."""
+    world = lab()
+
+    async def raw() -> bool:
+        async with serve(world.mcp) as url, Client(url, auth="admin-token") as client:
+            result = await client.call_tool("preview_strategy", arguments, raise_on_error=False)
+            return result.is_error
+
+    assert asyncio.run(raw()) is True
+    assert world.conn.execute("SELECT COUNT(*) FROM confirm_tokens").fetchone() == (0,)
+
+
+def test_a_malformed_option_range_names_the_strategy_options_field(serve: Serve) -> None:
+    no_kinds: list[str] = []
+    result = preview(
+        serve, lab(), preview_args(strategy=strategy(options=DECEMBER | {"kinds": no_kinds}))
+    )
+
+    assert result["error"]["code"] == "INVALID_INPUT"
+    assert "strategy.options.kinds" in result["error"]["message"]
+    assert "data.options" not in result["error"]["message"]
 
 
 def test_expiry_out_of_range_is_invalid_input(serve: Serve) -> None:

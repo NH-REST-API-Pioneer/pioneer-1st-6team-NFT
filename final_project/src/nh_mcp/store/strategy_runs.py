@@ -5,7 +5,7 @@
 - 모든 조회와 쓰기에 사용자 조건을 건다(안전 불변식 8). 서버가 다시 뜰 때 치울 줄을 찾는
   `to_clean_up`과, 서버 전체 동시 사용자 수만 세는 `running_users`만 사용자를 가리지 않는다.
 - 기록은 실행마다 최근 MAX_EVENTS개만 남긴다. 제안(suggestion)은 종목마다 가장 최근 것 하나만 두고
-  그 수에 세지 않는다(종목은 많아야 5개).
+  그 수에 세지 않는다(종목은 많아야 25개: 흐름 5개, 옵션 20개).
 """
 
 import json
@@ -19,11 +19,15 @@ from nh_mcp.domain import (
     JsonValue,
     Market,
     ModelHash,
+    OptionScope,
+    OptionSet,
     StrategyScope,
     Stream,
     Streams,
     UserId,
     model_hash,
+    option_set_data,
+    parse_option_set,
 )
 from nh_mcp.store.db import parse_stamp, stamp
 
@@ -39,6 +43,7 @@ type StopReason = Literal[
     "invalid_output",
     "key_removed",
     "unknown_order",
+    "combo_partial",
     "server_restart",
 ]
 type EventKind = Literal["output", "order", "fill", "stop", "warning", "suggestion"]
@@ -55,6 +60,7 @@ REASONS: tuple[StopReason, ...] = (
     "invalid_output",
     "key_removed",
     "unknown_order",
+    "combo_partial",
     "server_restart",
 )
 _STREAMS: tuple[Stream, ...] = ("tick", "book", "minute", "day")
@@ -64,7 +70,11 @@ MAX_EVENTS = 500
 
 @dataclass(frozen=True)
 class StrategyRun:
-    """켠 뒤에는 바뀌지 않는 것. 승인 범위(`scope`)와 해시가 승인받은 그대로다."""
+    """켠 뒤에는 바뀌지 않는 것. 승인 범위(`scope`)와 해시가 승인받은 그대로다.
+
+    options는 승인한 옵션 종목 묶음의 범위, option_symbols는 켤 때 그 범위로 고른 종목이다(M7b).
+    M7b 전에 켠 실행과 선물 전략은 None과 빈 집합이다.
+    """
 
     run_id: str
     user_id: UserId
@@ -75,6 +85,13 @@ class StrategyRun:
     model_hash: ModelHash | None
     scope: StrategyScope
     started_at: datetime
+    options: OptionSet | None = None
+    option_symbols: frozenset[str] = frozenset()
+
+    @property
+    def symbols(self) -> frozenset[str]:
+        """이 실행이 쓰는 종목 전부(흐름 종목과 옵션 종목). 종목 전체가 필요한 곳은 이것만 본다."""
+        return frozenset(self.streams) | self.option_symbols
 
 
 @dataclass(frozen=True)
@@ -116,6 +133,7 @@ def streams_text(streams: Streams) -> str:
 
 
 def scope_data(scope: StrategyScope) -> dict[str, JsonValue]:
+    options = scope.options
     return {
         "quantity": scope.quantity,
         "max_position": scope.max_position,
@@ -124,6 +142,10 @@ def scope_data(scope: StrategyScope) -> dict[str, JsonValue]:
         "expires_at": scope.expires_at.astimezone(UTC).isoformat(),
         "on_loss": scope.on_loss,
         "mode": scope.mode,
+        "on_expiry": scope.on_expiry,
+        "options": None
+        if options is None
+        else {"sell": options.sell, "premium_daily": format(options.premium_daily, "f")},
     }
 
 
@@ -148,9 +170,21 @@ def _streams(text: str) -> Streams:
     return out
 
 
+def _options(raw: object) -> OptionScope | None:
+    """옵션 항목. M7b 전에 켠 실행에는 칸이 없다(None)."""
+    if raw is None:
+        return None
+    values = _object(raw)
+    sell = values["sell"]
+    if type(sell) is not bool:
+        raise ValueError("옵션 매도 허용이 참·거짓이 아닙니다.")
+    return OptionScope(sell=sell, premium_daily=Decimal(str(values["premium_daily"])))
+
+
 def _scope(text: str) -> StrategyScope:
+    """M7b 전에 켠 실행은 on_expiry·options 칸이 없어 hold·None으로 읽는다."""
     values = _object(json.loads(text))
-    on_loss, mode = values["on_loss"], values["mode"]
+    on_loss, mode, on_expiry = values["on_loss"], values["mode"], values.get("on_expiry")
     return StrategyScope(
         quantity=_int(values["quantity"]),
         max_position=_int(values["max_position"]),
@@ -159,6 +193,8 @@ def _scope(text: str) -> StrategyScope:
         expires_at=datetime.fromisoformat(str(values["expires_at"])),
         on_loss="liquidate" if on_loss == "liquidate" else "hold",
         mode="auto" if mode == "auto" else "suggest",
+        on_expiry="liquidate" if on_expiry == "liquidate" else "hold",
+        options=_options(values.get("options")),
     )
 
 
@@ -192,9 +228,29 @@ def _stamp_or_none(raw: object) -> datetime | None:
     return None if raw is None else parse_stamp(str(raw))
 
 
+def _option_set(raw: object) -> OptionSet | None:
+    """옵션 종목 묶음의 범위. M7b 전에 켠 실행과 선물 전략은 NULL이다."""
+    if raw is None:
+        return None
+    parsed = parse_option_set(json.loads(str(raw)))
+    if parsed is None:
+        raise ValueError("옵션 종목 묶음의 모양이 아닙니다.")
+    return parsed
+
+
+def _option_symbols(raw: object) -> frozenset[str]:
+    """켤 때 고른 옵션 종목. M7b 전에 켠 실행은 NULL이다."""
+    if raw is None:
+        return frozenset()
+    listed: object = json.loads(str(raw))
+    if not isinstance(listed, list):
+        raise ValueError("종목 목록이 아닙니다.")
+    return frozenset(str(symbol) for symbol in cast(list[object], listed))
+
+
 _COLUMNS = (
     "run_id, user_id, market, streams, code_hash, params, model_hash, scope, state, reason, "
-    "started_at, stopped_at, session_id, last_event_at"
+    "started_at, stopped_at, session_id, last_event_at, options, option_symbols"
 )
 
 
@@ -211,6 +267,8 @@ def _row(row: tuple[object, ...]) -> RunRow:
         model_hash=hashed,
         scope=_scope(str(row[7])),
         started_at=parse_stamp(str(row[10])),
+        options=_option_set(row[14]),
+        option_symbols=_option_symbols(row[15]),
     )
     return RunRow(
         run=run,
@@ -227,7 +285,7 @@ def insert(conn: sqlite3.Connection, run: StrategyRun) -> None:
     with conn:
         conn.execute(
             f"INSERT INTO strategy_runs ({_COLUMNS}) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'starting', NULL, ?, NULL, NULL, NULL)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'starting', NULL, ?, NULL, NULL, NULL, ?, ?)",
             (
                 run.run_id,
                 run.user_id,
@@ -238,6 +296,8 @@ def insert(conn: sqlite3.Connection, run: StrategyRun) -> None:
                 run.model_hash,
                 _canonical(scope_data(run.scope)),
                 stamp(run.started_at),
+                None if run.options is None else _canonical(option_set_data(run.options)),
+                _canonical([*sorted(run.option_symbols)]),
             ),
         )
 

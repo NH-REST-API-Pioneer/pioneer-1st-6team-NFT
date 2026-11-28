@@ -1,6 +1,7 @@
 """옵션 묶음(M6). 묶음 하나가 `combos` 한 줄이고, 다리 주문은 `orders.combo_id`로 묶인다.
 
 - request·plan은 서비스가 쓴 JSON 문자열을 그대로 둔다. 읽어서 타입으로 바꾸는 것은 서비스다.
+- run_id는 자동 묶음(M7b)을 낸 전략 실행이다. 사람이 `place_combo`로 낸 묶음은 None이다.
 - 상태는 저장하지 않는다. 다리 주문의 체결에서 매번 계산한다. 넣은 뒤에 바뀌는 칸은
   lease_until뿐이다. 쥔 실행만 늘리고 놓는다(쥔 기한이 같을 때만 바꾼다).
 - 모든 조회와 쓰기에 사용자 조건을 건다(안전 불변식 8). 남의 묶음 id는 없는 묶음이다.
@@ -24,6 +25,7 @@ class Combo:
     request: str  # 묶음 요청 JSON
     plan: str  # guard가 만든 계획 JSON
     created_at: datetime
+    run_id: str | None = None  # 자동 묶음을 낸 전략 실행
 
 
 @dataclass(frozen=True)
@@ -36,8 +38,8 @@ def insert(conn: sqlite3.Connection, combo: Combo) -> None:
     """새 묶음. 아무도 쥐고 있지 않다."""
     with conn:
         conn.execute(
-            "INSERT INTO combos (id, user_id, market, request, plan, created_at, lease_until) "
-            "VALUES (?, ?, ?, ?, ?, ?, NULL)",
+            "INSERT INTO combos (id, user_id, market, request, plan, created_at, lease_until, "
+            "run_id) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
             (
                 combo.id,
                 combo.user_id,
@@ -45,13 +47,14 @@ def insert(conn: sqlite3.Connection, combo: Combo) -> None:
                 combo.request,
                 combo.plan,
                 stamp(combo.created_at),
+                combo.run_id,
             ),
         )
 
 
 def get(conn: sqlite3.Connection, user_id: UserId, combo_id: str) -> ComboRow | None:
     row = conn.execute(
-        "SELECT id, user_id, market, request, plan, created_at, lease_until FROM combos "
+        "SELECT id, user_id, market, request, plan, created_at, lease_until, run_id FROM combos "
         "WHERE id = ? AND user_id = ?",
         (combo_id, user_id),
     ).fetchone()
@@ -64,6 +67,7 @@ def get(conn: sqlite3.Connection, user_id: UserId, combo_id: str) -> ComboRow | 
         request=str(row[3]),
         plan=str(row[4]),
         created_at=parse_stamp(str(row[5])),
+        run_id=None if row[7] is None else str(row[7]),
     )
     return ComboRow(combo, None if row[6] is None else parse_stamp(str(row[6])))
 

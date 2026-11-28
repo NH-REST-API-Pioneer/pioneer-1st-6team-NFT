@@ -62,7 +62,7 @@ from nh_mcp.services.backtest import (
     MAX_TICK_EVENTS,
     MIXED,
     NO_MODEL,
-    OPTION_BACKTEST_OFF,
+    OPTIONS_SWITCH_OFF,
     OPTIONS_WITH_TICKS,
     PER_USER,
     BacktestRequest,
@@ -1607,7 +1607,7 @@ def test_options_with_a_tick_run_are_refused() -> None:
     with pytest.raises(StrategyInvalid) as caught:
         asyncio.run(lab.service.run(lab.user, request))
 
-    assert caught.value.message == OPTIONS_WITH_TICKS
+    assert caught.value.message == OPTIONS_WITH_TICKS.format(field="data.options")
     assert lab.nh.requests == []
 
 
@@ -1632,7 +1632,8 @@ def test_options_need_the_options_switch_before_anything_is_fetched() -> None:
     with pytest.raises(RiskBlocked) as caught:
         asyncio.run(lab.service.run(lab.user, with_options("750", "755")))
 
-    assert (caught.value.rule, caught.value.message) == ("options_off", OPTION_BACKTEST_OFF)
+    off = OPTIONS_SWITCH_OFF.format(field="data.options")
+    assert (caught.value.rule, caught.value.message) == ("options_off", off)
     assert lab.world.master.requested == []
     assert lab.nh.requests == []
     assert lab.sandbox.jobs == []

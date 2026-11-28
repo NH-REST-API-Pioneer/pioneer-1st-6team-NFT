@@ -1,5 +1,6 @@
 """실행기 테스트의 가짜들: 멈춰 둔 시계, 상태 있는 가짜 NH(주문·체결·잔고·봉), 대본대로 답하는
 세션, 가짜 수신기. 주문은 진짜 `OrderService`(리스크·승인 범위 규칙 포함)를 지나 가짜 NH로 나간다.
+자동 묶음은 진짜 `ComboService.place_run`을 지나고, 묶음의 쉬기는 멈춰 둔 시계로 잔다.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from nh_mcp.domain import (
     Candle,
     FillEvent,
     JsonValue,
+    OptionSet,
     Output,
     RiskLimits,
     SessionFailed,
@@ -34,12 +36,14 @@ from nh_mcp.domain import (
     StrategyScope,
     Streams,
     UserId,
+    option_set_data,
 )
 from nh_mcp.keys.service import KeyStore
 from nh_mcp.keys.vault import Vault
 from nh_mcp.markets.domestic import DomesticMarket
 from nh_mcp.markets.domestic_master import DomesticMaster
 from nh_mcp.markets.domestic_products import DomesticProducts
+from nh_mcp.markets.options import DomesticOptions
 from nh_mcp.nh.client import Credentials
 from nh_mcp.nh.clients import ClientPool
 from nh_mcp.realtime.feed import Subscription
@@ -48,6 +52,8 @@ from nh_mcp.runner.runner import Runner
 from nh_mcp.sandbox.client import SessionGone, SessionHandle
 from nh_mcp.sandbox.wire import BadOutput, output_from_wire, output_to_wire
 from nh_mcp.services.backtest import code_hash, params_key, streams_data
+from nh_mcp.services.combos import ComboDeps, ComboService
+from nh_mcp.services.options import OptionService
 from nh_mcp.services.orders import OrderService
 from nh_mcp.services.queries import QueryService
 from nh_mcp.services.runs import LiveFeeds, RunMarket
@@ -63,6 +69,8 @@ T0 = datetime(2026, 12, 1, 10, 0, tzinfo=KST)
 LIMITS = RiskLimits(Decimal("5000000"), 3, 2)
 CODE = "def on_event(event, ctx):\n    return None\n"
 API = "/trade/v1/domestic/"
+# 주문 입력의 체결 조건(exec_cnd_cd) FAK. 묶음 다리만 쓴다.
+FAK = "3"
 
 
 def scope(**changes: object) -> StrategyScope:
@@ -83,12 +91,14 @@ def approval(
     run_scope: StrategyScope,
     code: str = CODE,
     params: dict[str, JsonValue] | None = None,
+    options: OptionSet | None = None,
 ) -> str:
     """`start_strategy`가 소진한 승인 내용(`services/strategy.py`의 저장 모양)."""
     chosen = params or {}
     values: dict[str, JsonValue] = {
         "market": "domestic",
         "streams": streams_data(streams),
+        "options": None if options is None else option_set_data(options),
         "code_hash": code_hash(code),
         "params": params_key(chosen),
         "model_hash": None,
@@ -151,6 +161,10 @@ class VirtualTimer:
     async def advance(self, seconds: float) -> None:
         await self.run_until(self._now + timedelta(seconds=seconds))
 
+    async def sleep(self, delta: timedelta) -> None:
+        """묶음 서비스의 쉬기(`ComboService`의 sleep)."""
+        await self.sleep_until(self._now + delta)
+
 
 # ---- 가짜 NH ----------------------------------------------------------------
 
@@ -191,6 +205,8 @@ class Exchange:
     시장가는 `market_price(종목, 방향)`이 가격을 주면 그 자리에서 전량 체결, 지정가는 걸어 두고
     `cross`(체결가 하나)가 넘어설 때 지정가에 전량 체결한다. `tape`을 주면 봉으로 체결한다
     (백테스트와 같은 가정: 시장가는 그 분 봉 시가 ± 1틱, 지정가는 넘어선 첫 봉에서 지정가).
+    FAK 지정가(묶음 다리)는 받는 자리에서 `fak_fills`의 그 종목 수량만큼 지정가에 체결하고(없으면
+    전량) 남은 수량을 취소한다.
     """
 
     timer: VirtualTimer
@@ -205,7 +221,17 @@ class Exchange:
     )
     reject_orders: bool = False
     silent_orders: bool = False
+    # 이 주문 입력이면 거부한다(reject_orders와 같은 응답).
+    refuse: Callable[[dict[str, Any]], bool] = lambda _payload: False
+    # 이 종목의 주문에는 응답하지 않는다(silent_orders를 종목 하나에만).
+    silent_symbols: set[str] = field(default_factory=set[str])
+    # 종목 → FAK 주문마다 체결할 수량(차례로). 비면 전량 체결한다.
+    fak_fills: dict[str, list[int]] = field(default_factory=dict[str, list[int]])
     down_paths: set[str] = field(default_factory=set[str])
+    # 이 종목의 봉 조회(chart-minute·chart-daily)에는 응답하지 않는다.
+    down_charts: set[str] = field(default_factory=set[str])
+    # 이 종목의 시세(price)는 녹화 시세에서 상한가만 이 값으로 바꿔 답한다(녹화는 선물 시세다).
+    upper_limits: dict[str, Decimal] = field(default_factory=dict[str, Decimal])
     _applied: set[tuple[str, datetime]] = field(default_factory=set[tuple[str, datetime]])
     _numbers: itertools.count[int] = field(default_factory=lambda: itertools.count(101))
 
@@ -239,8 +265,8 @@ class Exchange:
     def _open(self, symbol: str | None = None) -> list[Placed]:
         return [o for o in self.placed if o.remaining and (symbol is None or o.symbol == symbol)]
 
-    def _fill(self, order: Placed, price: Decimal) -> None:
-        qty = order.remaining
+    def _fill(self, order: Placed, price: Decimal, qty: int | None = None) -> None:
+        qty = order.remaining if qty is None else qty
         order.paid += price * qty
         order.filled += qty
         key = (order.account, order.symbol)
@@ -284,7 +310,8 @@ class Exchange:
         payload: dict[str, Any] = json.loads(request.content or b"{}")
         path = request.url.path
         self.requests.append((now, account, path, payload))
-        if path in self.down_paths:
+        chart = path in (API + "chart-minute", API + "chart-daily")
+        if path in self.down_paths or (chart and payload.get("sym") in self.down_charts):
             raise httpx2.ReadTimeout("시간 초과", request=request)
         self._run_tape(now)
         body = self._answer(account, path.removeprefix(API), payload, now, request)
@@ -302,6 +329,9 @@ class Exchange:
         match name:
             case "price" | "price-bid" | "deposit" | "orderable-quantity" | "product-detail":
                 body = json.loads((RECORDED / f"{name}.json").read_text("utf-8"))["body"]
+                upper = self.upper_limits.get(payload.get("sym", ""))
+                if name == "price" and upper is not None:
+                    body["up"] = _num(upper)
             case "open-interest":
                 mine = [(s, q) for (a, s), q in self.positions.items() if a == account and q]
                 body = _occurs([self._held(account, s, q) for s, q in mine])
@@ -328,9 +358,9 @@ class Exchange:
     def _order(
         self, account: str, payload: dict[str, Any], now: datetime, request: httpx2.Request
     ) -> dict[str, Any]:
-        if self.silent_orders:
+        if self.silent_orders or payload["sym"] in self.silent_symbols:
             raise httpx2.ReadTimeout("시간 초과", request=request)
-        if self.reject_orders:
+        if self.reject_orders or self.refuse(payload):
             return {"ord_no": "", "msg_cd": "4001", "msg_cntn": "주문이 거부되었습니다"}
         side: Side = "buy" if payload["trd_div"] == "1" else "sell"
         kind: Literal["limit", "market"] = "limit" if payload["ord_tp_cd"] == "1" else "market"
@@ -345,7 +375,13 @@ class Exchange:
             placed_at=now,
         )
         self.placed.append(order)
-        if kind == "market":
+        if payload.get("exec_cnd_cd") == FAK and order.price is not None:
+            queue = self.fak_fills.get(order.symbol)
+            qty = queue.pop(0) if queue else order.quantity
+            if qty:
+                self._fill(order, order.price, qty)
+            order.cancelled = True
+        elif kind == "market":
             price = self._tape_market(order.symbol, side, now) if self.tape else None
             price = price if price is not None else self.market_price(order.symbol, side)
             if price is not None:
@@ -533,19 +569,27 @@ class Rig:
         self.keys = KeyStore(self.conn, vault, accept_any_key, self.timer)
         transport = httpx2.MockTransport(self.exchange)
         self.pool = ClientPool(self.conn, vault, self.timer, transport=transport)
-        master = DomesticMaster(self.timer, httpx2.MockTransport(FakeMaster()))
+        # 옵션 테스트는 master.extra["fut_opt"]에 옵션 행을 더한다(마스터를 처음 받기 전에).
+        self.master = FakeMaster()
+        master = DomesticMaster(self.timer, httpx2.MockTransport(self.master))
         domestic = DomesticMarket(self.pool, master, self.timer)
         products = DomesticProducts(self.pool, self.timer)
         for user, key in ((self.user, KEY_A), (self.other, KEY_B)):
             asyncio.run(self.keys.register(user, "domestic", Credentials(key, "secret-" + key)))
             limits.put(self.conn, user, "domestic", LIMITS, start)
         self.orders = OrderService(self.conn, self.timer, domestic, products, True)
+        combo_deps = ComboDeps(domestic, products, self.orders)
+        self.combos = ComboService(self.conn, self.timer, combo_deps, self.timer.sleep, True)
         self.recorder = FakeRecorder(tmp_path)
         # 대본대로 답하는 세션. 실제 실행기를 쓰는 테스트는 sessions로 넘기고 그쪽을 본다.
         self.sessions = FakeSessions(strategy)
         used: Sessions = self.sessions if sessions is None else sessions
-        market = RunMarket(QueryService(domestic), domestic, products)
-        self.deps = Deps(self.conn, self.timer, market, LiveFeeds(self.recorder), self.orders, used)
+        self.options = OptionService(
+            self.conn, self.timer, DomesticOptions(self.pool, master, self.timer)
+        )
+        market = RunMarket(QueryService(domestic), domestic, products, self.options)
+        feeds = LiveFeeds(self.recorder)
+        self.deps = Deps(self.conn, self.timer, market, feeds, self.orders, self.combos, used)
         self.runner = Runner(self.deps)
 
     def row(self, run_id: str, user: UserId | None = None) -> RunRow:

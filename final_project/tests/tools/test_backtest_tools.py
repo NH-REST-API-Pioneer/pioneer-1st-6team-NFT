@@ -779,16 +779,16 @@ def test_an_option_backtest_runs_the_picked_options_through_mcp(serve: Serve) ->
 BAD_RANGES: list[tuple[dict[str, Any], str]] = [
     (DECEMBER | {"expiry": "2026/12/10"}, "data.options.expiry"),
     (DECEMBER | {"expiry": "20261210"}, "data.options.expiry"),
-    (DECEMBER | {"strikes": ["750"]}, BAD_STRIKES),
-    (DECEMBER | {"strikes": ["750", "755", "760"]}, BAD_STRIKES),
-    (DECEMBER | {"strikes": ["755", "750"]}, BAD_STRIKES),
-    (DECEMBER | {"strikes": ["-750", "755"]}, BAD_STRIKES),
-    (DECEMBER | {"strikes": ["7.5e2", "755"]}, BAD_STRIKES),
-    (DECEMBER | {"strikes": ["750", "NaN"]}, BAD_STRIKES),
-    (DECEMBER | {"kinds": []}, BAD_KINDS),
-    (DECEMBER | {"kinds": ["call", "call"]}, BAD_KINDS),
-    (DECEMBER | {"kinds": ["straddle"]}, BAD_KINDS),
-    (DECEMBER | {"kinds": ["CALL"]}, BAD_KINDS),
+    (DECEMBER | {"strikes": ["750"]}, BAD_STRIKES.format(field="data.options")),
+    (DECEMBER | {"strikes": ["750", "755", "760"]}, BAD_STRIKES.format(field="data.options")),
+    (DECEMBER | {"strikes": ["755", "750"]}, BAD_STRIKES.format(field="data.options")),
+    (DECEMBER | {"strikes": ["-750", "755"]}, BAD_STRIKES.format(field="data.options")),
+    (DECEMBER | {"strikes": ["7.5e2", "755"]}, BAD_STRIKES.format(field="data.options")),
+    (DECEMBER | {"strikes": ["750", "NaN"]}, BAD_STRIKES.format(field="data.options")),
+    (DECEMBER | {"kinds": []}, BAD_KINDS.format(field="data.options")),
+    (DECEMBER | {"kinds": ["call", "call"]}, BAD_KINDS.format(field="data.options")),
+    (DECEMBER | {"kinds": ["straddle"]}, BAD_KINDS.format(field="data.options")),
+    (DECEMBER | {"kinds": ["CALL"]}, BAD_KINDS.format(field="data.options")),
 ]
 
 

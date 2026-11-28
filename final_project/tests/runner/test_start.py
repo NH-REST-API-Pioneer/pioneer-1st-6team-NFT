@@ -9,12 +9,22 @@ from pathlib import Path
 
 import pytest
 
-from nh_mcp.domain import BarEvent, ContractInfo, SessionFailed, Target
+from nh_mcp.domain import (
+    BarEvent,
+    ContractInfo,
+    OptionSet,
+    SessionFailed,
+    Streams,
+    Target,
+    TickBand,
+)
 from nh_mcp.services.runs import StartRefused
 from nh_mcp.store import strategy_runs
 
 from .rig import API, CODE, KEY_A, SYMBOL, T0, Placed, Rig, approval, flat_bar, held, scope
-from .scripts import MINUTE
+from .scripts import CALLS, EXPIRY, LOW_CALLS, MINUTE, option_approval, option_rig
+
+MARCH = "A0173000"  # 코스피200 F 202703. 옵션 전략 둘이 서로 다른 흐름 종목을 쓸 때.
 
 
 def refused(rig: Rig, payload: str | None = None, code: str = CODE) -> StartRefused:
@@ -119,3 +129,98 @@ def test_invalid_output_during_warm_up_stops_the_run_and_closes_the_session(
     assert [type(e) for e in rig.sessions.fed] == [BarEvent]
     assert rig.exchange.order_requests() == []
     assert held(rig) == 0
+
+
+# ---- 옵션 전략(M7b) -----------------------------------------------------------
+
+
+def test_an_option_run_picks_its_range_at_start_and_declares_the_options_to_the_session(
+    tmp_path: Path,
+) -> None:
+    """범위를 켤 때 마스터에서 다시 고른다. 고른 옵션은 1분봉 흐름으로 세션에 선언되고 종목 정보·
+    가격대별 틱이 간다. 데우기는 옵션 종목의 1분봉도 받는다."""
+    rig = option_rig(tmp_path)
+
+    async def scenario() -> str:
+        run_id = await rig.runner.start(rig.user, option_approval(), CODE, None)
+        await rig.runner.shutdown()
+        return run_id
+
+    run_id = asyncio.run(scenario())
+
+    run = rig.row(run_id).run
+    assert (run.options, run.option_symbols) == (LOW_CALLS, frozenset(CALLS))
+    assert run.symbols == {SYMBOL, *CALLS}
+    [job] = rig.sessions.opened
+    assert job.streams == {SYMBOL: frozenset({"minute"})} | dict.fromkeys(
+        CALLS, frozenset({"minute"})
+    )
+    call = ContractInfo("call", EXPIRY, Decimal("752.50"), Decimal("250000"), "KOSPI")
+    assert job.contracts["B016C752"] == call
+    assert set(job.contracts) == set(job.terms) == {SYMBOL, *CALLS}
+    ladder = (TickBand(Decimal(0), Decimal("0.01")), TickBand(Decimal(10), Decimal("0.05")))
+    assert job.terms["B016C750"].ticks == ladder
+    assert {c["sym"] for c in rig.exchange.calls("chart-minute")} == {SYMBOL, *CALLS}
+
+
+@pytest.mark.parametrize("waiting", [False, True], ids=["position", "open_order"])
+def test_refuses_when_the_account_has_a_position_or_order_in_a_picked_option(
+    tmp_path: Path, waiting: bool
+) -> None:
+    rig = option_rig(tmp_path)
+    if waiting:
+        order = Placed(KEY_A, "0000000001", "B016C755", "buy", "limit", 1, Decimal("4.10"), T0)
+        rig.exchange.placed.append(order)
+    else:
+        rig.exchange.positions[(KEY_A, "B016C755")] = -1
+
+    error = refused(rig, option_approval())
+
+    assert error.rule == "account_not_flat"
+    assert "B016C755" in error.message
+    assert nothing_started(rig)
+
+
+def test_two_runs_whose_picked_options_overlap_cannot_both_run(tmp_path: Path) -> None:
+    """흐름 종목이 달라도 고른 옵션 종목이 하나라도 겹치면 둘째는 켜지 않는다."""
+    rig = option_rig(tmp_path)
+    higher = OptionSet(EXPIRY, (Decimal("755"), Decimal("760")), frozenset({"call"}))
+
+    async def scenario() -> tuple[str, StartRefused]:
+        first = await rig.runner.start(rig.user, option_approval(), CODE, None)
+        march: Streams = {MARCH: frozenset({"minute"})}
+        try:
+            await rig.runner.start(rig.user, option_approval(higher, march), CODE, None)
+        except StartRefused as exc:
+            return first, exc
+        finally:
+            await rig.runner.shutdown()
+        raise AssertionError("둘째 실행이 켜졌다")
+
+    first, error = asyncio.run(scenario())
+
+    assert error.rule == "symbol_in_use"
+    assert f"B016C755(run_id {first})" in error.message
+    assert [r.run.run_id for r in strategy_runs.list_for(rig.conn, rig.user)] == [first]
+    assert len(rig.sessions.opened) == 1
+
+
+def test_an_option_run_is_refused_at_start_when_the_options_switch_is_off(tmp_path: Path) -> None:
+    rig = option_rig(tmp_path)
+    rig.conn.execute("DELETE FROM user_features WHERE feature = 'options'")
+
+    error = refused(rig, option_approval())
+
+    assert error.rule == "options_off"
+    assert nothing_started(rig)
+
+
+def test_an_option_range_with_nothing_listed_at_start_is_refused(tmp_path: Path) -> None:
+    rig = option_rig(tmp_path)
+    nothing = OptionSet(EXPIRY, (Decimal("1"), Decimal("2")), frozenset({"call"}))
+
+    error = refused(rig, option_approval(nothing))
+
+    assert error.rule == "option_range"
+    assert "strategy.options" in error.message
+    assert nothing_started(rig)

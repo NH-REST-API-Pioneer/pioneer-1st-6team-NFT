@@ -5,6 +5,7 @@
   0으로 돌린다(그래서 손익은 "오늘" 것이다).
 - `track`: 그 실행이 낸 주문들을 오늘 주문 내역과 맞춰 새 체결과 끝난 주문을 찾는다. 맞지 않거나
   읽을 수 없는 것이 있으면 이유를 돌려준다(부르는 쪽이 전략을 멈춘다, 모르면 막는다).
+- `RunPremium`: 그 실행의 오늘 옵션 매수 프리미엄(승인 범위 규칙 `scope_premium`이 본다).
 """
 
 from collections.abc import Callable, Mapping, Sequence
@@ -103,7 +104,8 @@ class RunBook:
 
 @dataclass
 class Resting:
-    """그 실행이 낸, 아직 끝나지 않은 주문. filled·paid는 지금까지 본 체결수량과 체결 금액."""
+    """그 실행이 낸, 아직 끝나지 않은 주문. price는 지정가(시장가는 None), filled·paid는 지금까지 본
+    체결수량과 체결 금액."""
 
     order_id: int
     order_no: str
@@ -111,6 +113,7 @@ class Resting:
     side: Side
     quantity: int
     placed_at: datetime
+    price: Decimal | None
     filled: int = 0
     paid: Decimal = field(default=_ZERO)
 
@@ -183,3 +186,61 @@ def track(
         if row.state != "open" or row.remaining == 0:
             done.add(order.order_id)
     return Tracked(fills, frozenset(done), None)
+
+
+# ---- 옵션 매수 프리미엄 -------------------------------------------------------
+
+
+class RunPremium:
+    """그 실행의 오늘 옵션 매수 프리미엄(원): 체결한 매수와 걸어 둔 매수의 가격·승수·수량의 곱.
+
+    `RunSnapshot.premium_today`가 이 값이다. 사용자 프리미엄 규칙(`services.orders`의
+    `_book`)과 같은 셈을 이 실행의 주문에만 한다. 체결은 본 날로 센다(날이 바뀌면 0부터).
+    체결가가 0 이하인 옵션 매수를 보면 그날은 모르는 값(None)이다. 옵션 종목이 없는 실행은 늘
+    0이다.
+    """
+
+    def __init__(self, multipliers: Mapping[str, Decimal], day: date) -> None:
+        # 옵션 종목 → 승수.
+        self._multipliers = dict(multipliers)
+        self._day = day
+        self._spent: Decimal | None = _ZERO
+
+    def fill(self, day: date, symbol: str, side: Side, qty: int, price: Decimal) -> None:
+        if side == "sell" or symbol not in self._multipliers:
+            return
+        self._roll(day)
+        if self._spent is not None:
+            self._spent = None if price <= 0 else self._spent + self._cost(symbol, price, qty)
+
+    def market_buys(self, resting: Sequence[Resting]) -> list[str]:
+        """걸어 둔 시장가 옵션 매수의 종목. today에 그 상한가가 있어야 한다."""
+        return sorted({r.symbol for r in self._buys(resting) if r.price is None})
+
+    def today(
+        self, day: date, resting: Sequence[Resting], upper_limits: Mapping[str, Decimal | None]
+    ) -> Decimal | None:
+        """오늘 체결 + 걸린 매수의 남은 수량(지정가는 그 가격, 시장가는 upper_limits).
+
+        모르면 None.
+        """
+        self._roll(day)
+        total = self._spent
+        if total is None:
+            return None
+        for order in self._buys(resting):
+            price = order.price if order.price is not None else upper_limits.get(order.symbol)
+            if price is None:
+                return None
+            total += self._cost(order.symbol, price, order.quantity - order.filled)
+        return total
+
+    def _roll(self, day: date) -> None:
+        if day != self._day:
+            self._day, self._spent = day, _ZERO
+
+    def _buys(self, resting: Sequence[Resting]) -> list[Resting]:
+        return [r for r in resting if r.side == "buy" and r.symbol in self._multipliers]
+
+    def _cost(self, symbol: str, price: Decimal, qty: int) -> Decimal:
+        return price * self._multipliers[symbol] * qty

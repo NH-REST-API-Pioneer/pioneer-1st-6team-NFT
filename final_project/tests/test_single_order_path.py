@@ -5,9 +5,10 @@
   `OrderService.place_auto`(같은 리스크 검사와 승인 범위 규칙 뒤, 사람 승인 2026-11-25),
   `OrderService.place_leg`(옵션 묶음의 다리, 같은 리스크 검사를 묶음 계획과 함께, M6 사람 승인
   2026-11-27) 셋.
-- 확인 토큰 없이 주문을 내는 `place_auto`·`place_leg`를 부르는 곳은 각각 하나.
-  `place_auto`는 실행 중인 전략(`RunTask._place`), `place_leg`는 묶음 토큰을 소진하고 묶음을
-  쥔 `ComboService`의 다리 보내기(`ComboService._send`)다.
+- 확인 토큰 없이 주문을 내는 `place_auto`·`place_leg`·`place_run`을 부르는 곳은 각각 하나.
+  `place_auto`는 실행 중인 전략(`RunTask._place`), `place_leg`는 묶음을 쥔 `ComboService`의 다리
+  보내기(`ComboService._send`), 자동 묶음 `ComboService.place_run`(M7b, 사람 승인 2026-11-28)은
+  실행 중인 전략의 묶음 내기(`RunTask._combo`)다. 자동 묶음 되돌리기는 `place_auto`(정리 주문)다.
 - 취소를 보내는 `send_cancel`을 쓰는 곳은 `OrderService.cancel` 하나.
 - NH 주문·취소 경로 상수(`ORDER`, `CANCEL`)를 읽는 곳은 `send_order`·`send_cancel` 안뿐.
 
@@ -86,10 +87,11 @@ def test_submit_is_called_only_from_place_place_auto_and_place_leg() -> None:
 
 
 def test_the_tokenless_senders_have_one_caller_each() -> None:
-    found = uses("place_auto", "place_leg")
+    found = uses("place_auto", "place_leg", "place_run")
 
     assert found["place_auto"] == [("runner/run.py", "RunTask._place")]
     assert found["place_leg"] == [("services/combos.py", "ComboService._send")]
+    assert found["place_run"] == [("runner/run.py", "RunTask._combo")]
 
 
 def test_send_cancel_is_used_only_in_cancel() -> None:

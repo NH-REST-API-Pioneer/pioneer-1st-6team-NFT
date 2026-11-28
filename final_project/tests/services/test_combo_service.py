@@ -1,4 +1,4 @@
-"""옵션 묶음 서비스: 미리보기(가상 계좌), 이어 하기, 승인 문구, 실행(재생 데이터), 우회.
+"""옵션 묶음 서비스: 미리보기(가상 계좌), 이어 하기, 승인 문구, 실행(재생 데이터), 우회, 자동 묶음.
 
 가짜 거래소(`Exchange`)가 다리 주문을 받아, 주문마다 정해 둔 주문내역 행을 조회 때마다 차례로
 돌려준다(마지막 것은 되풀이). 잔고·미체결·오늘 체결은 지금까지 돌려준 행에서 만든다. 행은 명세
@@ -25,8 +25,11 @@ from nh_mcp.domain import (
     ComboRequest,
     Leg,
     OptionLimits,
+    OptionScope,
     OrderRequest,
     RiskLimits,
+    RunSnapshot,
+    StrategyScope,
     Unbounded,
     UserId,
 )
@@ -53,10 +56,12 @@ from nh_mcp.services.combos import (
 )
 from nh_mcp.services.orders import (
     ConfirmInvalid,
+    InvalidCancel,
     LeaseLost,
     LegClaim,
     LimitsNotSet,
     NotApproved,
+    NotRunOrder,
     OrderService,
     RiskBlocked,
     UnknownState,
@@ -841,3 +846,179 @@ def test_place_leg_needs_the_same_limits_as_any_order() -> None:
     with pytest.raises(LimitsNotSet):
         asyncio.run(s.orders.place_leg(s.user, s.leg_claim(), s.vertical(), SELL_LEG, ()))
     assert s.exchange.orders == []
+
+
+# ---- 자동 묶음(place_run, M7b) ------------------------------------------------------------
+#
+# 실행 run-1은 1회 2계약·최대 2계약·하루 10번, 새 옵션 매도는 승인하지 않았고(sell=False) 하루
+# 프리미엄은 넉넉하다. 실행기가 넘기는 요청은 허용 폭이 0이다. 수직 스프레드의 순가격은 1.00이라
+# 매수가 2.00에 체결되면 매도 하한도 1.00이다.
+
+RUN_VERTICAL = replace(VERTICAL, slippage=Decimal(0))
+RUN_RANGE = ("1.00", "1.05")  # 730 콜 매수 1호가 1.00 = 하한
+
+
+def snapshot(sell: bool = False, **changes: object) -> RunSnapshot:
+    scope = StrategyScope(
+        quantity=2,
+        max_position=2,
+        daily_orders=10,
+        daily_loss=Decimal(1000000),
+        expires_at=T0 + timedelta(days=3),
+        on_loss="hold",
+        mode="auto",
+        on_expiry="liquidate",
+        options=OptionScope(sell, Decimal(10000000)),
+    )
+    base = RunSnapshot(
+        run_id="run-1",
+        scope=scope,
+        symbols=frozenset({CALL, CALL_730, PUT, PUT_720}),
+        resting_qty=0,
+        orders_today=0,
+        strategy_pnl=Decimal(0),
+        premium_today=Decimal(0),
+    )
+    return replace(base, **changes)
+
+
+def place_run(
+    s: Setup, request: ComboRequest = RUN_VERTICAL, run: RunSnapshot | None = None
+) -> ComboResult:
+    return asyncio.run(s.service.place_run(s.user, run or snapshot(), request))
+
+
+def test_place_run_sends_the_legs_without_a_token_and_marks_them_with_the_run() -> None:
+    """토큰도 승인 창도 없다. 승인 범위가 새 매도를 허용하지 않지만 한정된 묶음의 파는 다리라
+    나간다. 묶음 행과 두 다리 주문 행에 그 실행이 남아, 그 실행이 다리를 자기 주문으로 본다."""
+    s = Setup()
+    s.exchange.book[CALL_730] = RUN_RANGE
+    s.exchange.script = [filled(2, "2.00"), filled(2, "1.00")]
+
+    result = place_run(s)
+
+    assert (result.status, result.stop) == ("filled", None)
+    assert [sent_as(o) for o in s.exchange.orders] == [
+        (CALL, "1", "2", "2.00", "3"),
+        (CALL_730, "2", "2", "1.00", "3"),
+    ]
+    row = combos.get(s.conn, s.user, result.combo_id)
+    assert row is not None
+    assert (row.combo.run_id, row.lease_until) == ("run-1", None)
+    legs = orders.list_for_combo(s.conn, s.user, result.combo_id)
+    assert [(o.run_id, o.combo_id) for o in legs] == [("run-1", result.combo_id)] * 2
+    rows: list[tuple[int]] = s.conn.execute("SELECT COUNT(*) FROM confirm_tokens").fetchall()
+    assert rows == [(0,)]
+    # 다리는 그 실행의 주문이다(남은 수량이 없어 취소할 것이 없을 뿐). 다른 실행의 주문은 아니다.
+    with pytest.raises(InvalidCancel):
+        asyncio.run(s.orders.cancel_run_order(s.user, "run-1", legs[0].id))
+    with pytest.raises(NotRunOrder):
+        asyncio.run(s.orders.cancel_run_order(s.user, "run-2", legs[0].id))
+
+
+@pytest.mark.parametrize("sell", [False, True], ids=["sell_not_approved", "sell_approved"])
+def test_an_unbounded_combos_sell_leg_needs_the_runs_sell_approval(sell: bool) -> None:
+    """730 콜과 720 풋을 함께 파는 스트랭글(최대 손실이 한정되지 않음). 사용자는 '옵션 매도'를
+    켰다. 승인 범위가 새 매도를 허용하지 않으면 첫 다리가 scope_option_sell에 막혀 아무것도 보내지
+    않는다."""
+    s = Setup()
+    features.turn_on(s.conn, s.user, "option_sell", T0)
+    s.set_limits(replace(LIMITS, options=replace(OPTION_LIMITS, max_short=4)))
+    strangle = ComboRequest(
+        "domestic",
+        (Leg(CALL_730, "sell", Decimal("1.00")), Leg(PUT_720, "sell", Decimal("1.00"))),
+        1,
+        Decimal(0),
+    )
+    s.exchange.book[PUT_720] = RUN_RANGE
+    s.exchange.script = [filled(1, "1.00"), filled(1, "1.00")]
+
+    result = place_run(s, strangle, snapshot(sell))
+
+    if sell:
+        assert result.status == "filled"
+        assert [o["sym"] for o in s.exchange.orders] == [CALL_730, PUT_720]
+    else:
+        assert (result.status, result.stop) == (
+            "previewed",
+            ComboStop("risk_blocked", "scope_option_sell"),
+        )
+        assert s.exchange.orders == []
+
+
+def test_the_sell_leg_counts_the_buy_leg_in_the_runs_daily_orders() -> None:
+    """오늘 이 실행이 9번 냈고 하루 10번을 승인했다. 사는 다리가 10번째라 파는 다리는
+    scope_daily_orders에 막힌다(실행기가 묶음 전에 센 9번만 보면 지나갔을 것이다)."""
+    s = Setup()
+    s.exchange.book[CALL_730] = RUN_RANGE
+    s.exchange.script = [filled(2, "2.00"), filled(2, "1.00")]
+
+    result = place_run(s, run=snapshot(orders_today=9))
+
+    assert (result.status, result.stop) == (
+        "partial",
+        ComboStop("risk_blocked", "scope_daily_orders"),
+    )
+    assert [o["sym"] for o in s.exchange.orders] == [CALL]
+
+
+@pytest.mark.parametrize(
+    ("cap", "both"), [(Decimal(875000), True), (Decimal(874999), False)], ids=["at_cap", "over_cap"]
+)
+def test_the_second_buy_counts_the_first_buys_premium_in_the_runs_cap(
+    cap: Decimal, both: bool
+) -> None:
+    """725 콜 2.00 + 725 풋 1.50 스트래들 매수 1계약. 콜 체결 50만에 풋 37.5만을 더한 87.5만이 이
+    실행의 하루 프리미엄 안이어야 풋이 나간다(실행기가 묶음 전에 센 0원만 보면 지나갔을 것이다)."""
+    s = Setup()
+    straddle = ComboRequest(
+        "domestic",
+        (Leg(CALL, "buy", Decimal("2.00")), Leg(PUT, "buy", Decimal("1.50"))),
+        1,
+        Decimal(0),
+    )
+    s.exchange.book[PUT] = ("1.45", "1.50")
+    s.exchange.script = [filled(1, "2.00"), filled(1, "1.50")]
+    run = snapshot()
+    scope = replace(run.scope, options=OptionScope(False, cap))
+
+    result = place_run(s, straddle, replace(run, scope=scope))
+
+    if both:
+        assert result.status == "filled"
+        assert [o["sym"] for o in s.exchange.orders] == [CALL, PUT]
+    else:
+        assert result.stop == ComboStop("risk_blocked", "scope_premium")
+        assert [o["sym"] for o in s.exchange.orders] == [CALL]
+
+
+def test_a_combo_rule_blocks_place_run_before_any_combo_row() -> None:
+    """묶음 판정(묶음 최대 손실 한도 없음)에서 막히면 묶음 행을 넣지 않고 RiskBlocked다."""
+    s = Setup()
+    s.set_limits(combo_with_options(None))
+
+    with pytest.raises(RiskBlocked) as caught:
+        place_run(s)
+
+    assert caught.value.rule == "limits_not_set"
+    assert (s.combo_ids(), s.exchange.orders) == ([], [])
+
+
+def test_another_user_cannot_reach_a_runs_combo_or_its_legs() -> None:
+    """실행의 묶음이 사는 다리만 체결된 채 멈췄다. 다른 사용자는 그 묶음을 이어 할 수도, 그 실행
+    id로 다리를 취소할 수도 없다(불변식 8)."""
+    s = Setup()
+    other = s.add_user("g-other", "other@example.com", "fake-key-2")
+    s.exchange.book[CALL_730] = ("0.90", "1.00")
+    s.exchange.script = [filled(2, "2.00")]
+    result = place_run(s)
+    assert (result.status, result.stop) == ("partial", ComboStop("price_out_of_range"))
+    [leg] = orders.list_for_combo(s.conn, s.user, result.combo_id)
+
+    with pytest.raises(UnknownCombo):
+        s.resume(result.combo_id, user=other)
+    with pytest.raises(NotRunOrder):
+        asyncio.run(s.orders.cancel_run_order(other, "run-1", leg.id))
+    assert combos.get(s.conn, other, result.combo_id) is None
+    assert orders.list_for_combo(s.conn, other, result.combo_id) == []
+    assert len(s.exchange.orders) == 1

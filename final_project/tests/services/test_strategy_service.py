@@ -15,12 +15,14 @@ from pathlib import Path
 
 import httpx2
 import pytest
-from fakes import T0, NoRuns, World, auto_run_on
+from fakes import T0, NoRuns, World, auto_run_on, options_on
 
 from nh_mcp.domain import (
     KST,
     JsonValue,
     ModelHash,
+    OptionLimits,
+    OptionScope,
     OptionSet,
     RiskLimits,
     StrategyScope,
@@ -30,21 +32,30 @@ from nh_mcp.domain import (
 )
 from nh_mcp.markets.domestic import DomesticMarket
 from nh_mcp.markets.domestic_master import DomesticMaster
+from nh_mcp.markets.options import DomesticOptions
 from nh_mcp.services.backtest import MIXED, NO_MODEL, StrategyInvalid, code_hash, run_key
+from nh_mcp.services.options import OptionService
 from nh_mcp.services.orders import LimitsNotSet, RiskBlocked
 from nh_mcp.services.queries import UnknownSymbol
+from nh_mcp.services.runs import SYMBOL_IN_USE, StartRefused
 from nh_mcp.services.strategy import (
     MAX_APPROVAL,
     MAX_DAILY_ORDERS,
     NOT_BACKTESTED,
+    OPTION_NEEDS_LIQUIDATE,
+    OPTION_SCOPE_WITHOUT_SET,
+    OPTION_SET_WITHOUT_SCOPE,
+    PREMIUM_NOT_POSITIVE,
     SCOPE_EXCEEDS_LIMITS,
     STRATEGY_TTL,
     StrategyPreview,
     StrategyRequest,
     StrategyService,
+    StrategySources,
 )
-from nh_mcp.store import limits, users
+from nh_mcp.store import features, limits, strategy_runs, users
 from nh_mcp.store.backtests import SUCCESS, NewRun, RunKey, record
+from nh_mcp.store.strategy_runs import Change, RunState, StrategyRun
 
 SYMBOL = "A016C000"  # 코스피200 F 202612
 MINI = "A056C000"  # 미니코스피 F 202612
@@ -113,7 +124,11 @@ class Desk:
         auto_run_on(self.conn, self.user, self.other)
         master = DomesticMaster(clock, transport=httpx2.MockTransport(self.world.master))
         domestic = DomesticMarket(self.world.pool, master, clock)
-        self.service = StrategyService(self.conn, clock, domestic, self.world.models, NoRuns())
+        self.options = OptionService(
+            self.conn, clock, DomesticOptions(self.world.pool, master, clock)
+        )
+        sources = StrategySources(domestic, self.world.models, self.options)
+        self.service = StrategyService(self.conn, clock, sources, NoRuns())
 
     def upload(self, user: UserId, content: bytes) -> ModelHash:
         draft = self.world.models.draft(user)
@@ -157,7 +172,9 @@ def test_issues_strategy_token_with_full_scope() -> None:
     assert json.loads(payload) == {
         "market": "domestic",
         "streams": {SYMBOL: ["day"]},
+        "options": None,
         "names": {SYMBOL: "코스피200 F 202612"},
+        "option_count": 0,
         "code_hash": code_hash(CODE),
         "params": '{"band":"0.02","window":3}',
         "model_hash": None,
@@ -169,6 +186,8 @@ def test_issues_strategy_token_with_full_scope() -> None:
             "expires_at": SCOPE.expires_at.astimezone(UTC).isoformat(),
             "on_loss": "liquidate",
             "mode": "auto",
+            "on_expiry": "hold",
+            "options": None,
         },
     }
     # 코드 원문은 토큰에 없다.
@@ -179,6 +198,7 @@ def test_issues_strategy_token_with_full_scope() -> None:
     assert detail == {
         "outcome": "issued",
         "streams": {SYMBOL: ["day"]},
+        "options": None,
         "code_hash": code_hash(CODE),
         "model_hash": None,
     }
@@ -379,9 +399,9 @@ def test_failed_runs_do_not_count(status: str) -> None:
     assert caught.value.rule == NOT_BACKTESTED
 
 
-def test_a_backtest_with_an_option_set_never_backs_a_preview() -> None:
-    """preview_strategy는 M7b 전까지 옵션 종목 묶음을 받지 않는다. 코드·파라미터·흐름·모델이 같아도
-    옵션 종목 묶음으로 돌린 백테스트는 근거가 되지 못한다."""
+def test_a_backtest_with_an_option_set_never_backs_a_futures_preview() -> None:
+    """코드·파라미터·흐름·모델이 같아도 옵션 종목 묶음으로 돌린 백테스트는 옵션 범위가 없는 선물
+    전략의 근거가 되지 못한다(키의 옵션 칸이 다르다)."""
     desk = Desk(with_run=False)
     december = OptionSet(date(2026, 12, 10), (Decimal("750"), Decimal("755")), frozenset({"call"}))
     add_run(desk.conn, desk.user, run_key(CODE, PARAMS, DAY, None, december))
@@ -539,3 +559,240 @@ def test_another_users_model_is_a_missing_one(tmp_path: Path) -> None:
 
     assert caught.value.message == NO_MODEL
     assert desk.tokens() == []
+
+
+# ---- 옵션 전략(M7b) -----------------------------------------------------------
+
+OPTION_MASTER = Path(__file__).resolve().parents[1] / "fixtures" / "master" / "kospi200_options.mst"
+EXPIRY = date(2026, 12, 10)
+# 2026-12물 750·752.5·755 콜·풋 여섯 종목.
+DECEMBER = OptionSet(EXPIRY, (Decimal("750"), Decimal("755")), frozenset({"call", "put"}))
+OPTION_LIMITS = RiskLimits(Decimal("500000"), 3, 2, OptionLimits(Decimal("1000000"), 10, 2))
+OPTION_SCOPE = replace(SCOPE, on_expiry="liquidate", options=OptionScope(False, Decimal("600000")))
+OPTION_REQUEST = StrategyRequest(CODE, PARAMS, DAY, OPTION_SCOPE, None, DECEMBER)
+
+
+def option_desk(*, switch: bool = True, sell: bool = False, option_limits: bool = True) -> Desk:
+    """마스터에 2026-12물 옵션이 있고, DECEMBER 범위로 성공한 백테스트가 있는 사용자."""
+    desk = Desk(with_limits=False, with_run=False)
+    desk.world.master.extra["fut_opt"] = OPTION_MASTER.read_text(encoding="utf-8")
+    limits.put(desk.conn, desk.user, "domestic", OPTION_LIMITS if option_limits else LIMITS, T0)
+    add_run(desk.conn, desk.user, run_key(CODE, PARAMS, DAY, None, DECEMBER))
+    if switch:
+        options_on(desk.conn, desk.user)
+    if sell:
+        features.turn_on(desk.conn, desk.user, "option_sell", T0)
+    return desk
+
+
+def with_option_scope(**changes: object) -> StrategyRequest:
+    return replace(OPTION_REQUEST, scope=replace(OPTION_SCOPE, **changes))
+
+
+def test_an_option_strategy_backtested_with_the_same_range_gets_a_token() -> None:
+    """토큰에는 고른 종목이 아니라 범위와 고른 종목 수가 들어간다. 요약에 범위·매도·프리미엄·만료
+    정리가 보인다."""
+    desk = option_desk()
+
+    result = go(desk, OPTION_REQUEST)
+
+    [(_, payload, _)] = desk.tokens()
+    stored = json.loads(payload)
+    december = {"expiry": "2026-12-10", "strikes": ["750", "755"], "kinds": ["call", "put"]}
+    assert (stored["options"], stored["option_count"]) == (december, 6)
+    assert stored["scope"]["on_expiry"] == "liquidate"
+    assert stored["scope"]["options"] == {"sell": False, "premium_daily": "600000"}
+    assert "B016C750" not in payload
+    for part in (
+        "코스피200 F 202612 일봉 · 옵션 2026-12-10 만기 · 행사가 750~755 · 콜·풋 · 6종목 · ",
+        "만료 때 포지션 정리",
+        "새 옵션 매도 안 함(최대 손실이 한정된 묶음의 파는 다리는 냄)",
+        "옵션 매수 프리미엄 하루 600,000원까지",
+    ):
+        assert part in result.summary, part
+    assert desk.audits()[-1][2] == {
+        "outcome": "issued",
+        "streams": {SYMBOL: ["day"]},
+        "options": december,
+        "code_hash": code_hash(CODE),
+        "model_hash": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "backtested",
+    [
+        None,
+        replace(DECEMBER, strikes=(Decimal("750"), Decimal("757.5"))),
+        replace(DECEMBER, kinds=frozenset({"call"})),
+    ],
+    ids=["no_options", "other_strikes", "other_kinds"],
+)
+def test_a_backtest_with_another_option_range_gives_no_token(backtested: OptionSet | None) -> None:
+    desk = option_desk()
+    desk.conn.execute("DELETE FROM backtest_runs")
+    add_run(desk.conn, desk.user, run_key(CODE, PARAMS, DAY, None, backtested))
+
+    with pytest.raises(RiskBlocked) as caught:
+        go(desk, OPTION_REQUEST)
+
+    assert caught.value.rule == NOT_BACKTESTED
+    assert desk.tokens() == []
+
+
+def test_an_option_strategy_needs_the_options_switch_before_the_master_is_read() -> None:
+    desk = option_desk(switch=False)
+
+    with pytest.raises(RiskBlocked) as caught:
+        go(desk, OPTION_REQUEST)
+
+    assert caught.value.rule == "options_off"
+    assert "strategy.options" in caught.value.message
+    assert desk.world.master.requested == []
+    assert desk.tokens() == []
+
+
+@pytest.mark.parametrize(
+    ("request_", "said"),
+    [
+        (with_option_scope(options=None), OPTION_SET_WITHOUT_SCOPE),
+        (with_option_scope(on_expiry="hold"), OPTION_NEEDS_LIQUIDATE),
+        (with_option_scope(options=OptionScope(False, Decimal(0))), PREMIUM_NOT_POSITIVE),
+        (replace(OPTION_REQUEST, options=None), OPTION_SCOPE_WITHOUT_SET),
+    ],
+    ids=["no_option_scope", "hold_on_expiry", "zero_premium", "futures_with_option_scope"],
+)
+def test_option_scope_shape_is_checked(request_: StrategyRequest, said: str) -> None:
+    desk = option_desk()
+
+    with pytest.raises(StrategyInvalid) as caught:
+        go(desk, request_)
+
+    assert caught.value.message == said
+    assert desk.tokens() == []
+
+
+def test_the_approval_must_end_on_a_kst_date_before_the_option_expiry() -> None:
+    """만료 정리가 늦어도 만기일 장 시작에 나가도록. 날짜는 KST로 본다."""
+    desk = option_desk()
+    desk.world.clock.now = datetime(2026, 12, 5, 10, 0, tzinfo=KST)
+    # UTC로는 12-09지만 KST로는 만기일(12-10) 0시다.
+    on_expiry_day = datetime(2026, 12, 9, 15, 0, tzinfo=UTC)
+
+    with pytest.raises(StrategyInvalid) as caught:
+        go(desk, with_option_scope(expires_at=on_expiry_day))
+
+    assert "2026-12-10" in caught.value.message and "KST" in caught.value.message
+    go(desk, with_option_scope(expires_at=on_expiry_day - timedelta(minutes=1)))
+    assert len(desk.tokens()) == 1
+
+
+def test_premium_daily_is_capped_by_the_users_option_premium_limit() -> None:
+    desk = option_desk()
+
+    with pytest.raises(RiskBlocked) as caught:
+        go(desk, with_option_scope(options=OptionScope(False, Decimal("1000000.01"))))
+
+    assert caught.value.rule == SCOPE_EXCEEDS_LIMITS
+    assert "premium_daily" in caught.value.message and "1000000" in caught.value.message
+    go(desk, with_option_scope(options=OptionScope(False, Decimal("1000000"))))
+    assert len(desk.tokens()) == 1
+
+
+def test_an_option_strategy_without_option_limits_is_limits_not_set() -> None:
+    desk = option_desk(option_limits=False)
+
+    with pytest.raises(LimitsNotSet):
+        go(desk, OPTION_REQUEST)
+
+    assert desk.tokens() == []
+    # 선물 한도는 있으니 선물 전략은 그대로 된다.
+    add_run(desk.conn, desk.user, key_for())
+    go(desk)
+    assert len(desk.tokens()) == 1
+
+
+def test_allowing_new_option_sells_needs_the_option_sell_switch() -> None:
+    selling = with_option_scope(options=OptionScope(True, Decimal("600000")))
+    off = option_desk()
+
+    with pytest.raises(RiskBlocked) as caught:
+        go(off, selling)
+
+    assert caught.value.rule == "option_sell_off"
+    assert off.tokens() == []
+    on = option_desk(sell=True)
+    result = go(on, selling)
+    assert "새 옵션 매도 허용" in result.summary
+
+
+@pytest.mark.parametrize(
+    ("request_", "said"),
+    [
+        (
+            replace(OPTION_REQUEST, options=replace(DECEMBER, strikes=(Decimal(1), Decimal(2)))),
+            "에 맞는 코스피200 월물 옵션이 없습니다",
+        ),
+        (
+            replace(
+                OPTION_REQUEST, options=replace(DECEMBER, strikes=(Decimal(740), Decimal(770)))
+            ),
+            "26개라 20개를 넘습니다",
+        ),
+        (
+            replace(OPTION_REQUEST, streams={**DAY, "B016C750": frozenset({"minute"})}),
+            "B016C750",
+        ),
+    ],
+    ids=["none_in_range", "too_many", "in_streams_too"],
+)
+def test_the_option_range_is_picked_by_the_backtest_rules(
+    request_: StrategyRequest, said: str
+) -> None:
+    """백테스트와 같은 고르기(`resolve_options`). 문구는 미리보기의 칸 이름을 쓴다."""
+    desk = option_desk()
+
+    with pytest.raises(StrategyInvalid) as caught:
+        go(desk, request_)
+
+    assert said in caught.value.message and "strategy.options" in caught.value.message
+    assert desk.tokens() == []
+
+
+def holding_option(desk: Desk, user: UserId, run_id: str, state: RunState) -> None:
+    """미니 선물을 흐름으로, 2026-12물 755 콜(B016C755)을 옵션 종목으로 쓰는 실행 한 줄."""
+    run = StrategyRun(
+        run_id,
+        user,
+        "domestic",
+        {MINI: frozenset({"minute"})},
+        code_hash(CODE),
+        {},
+        None,
+        OPTION_SCOPE,
+        T0,
+        DECEMBER,
+        frozenset({"B016C755"}),
+    )
+    strategy_runs.insert(desk.conn, run)
+    if state != "starting":
+        change = Change("starting", state, "user" if state == "stopped" else None)
+        assert strategy_runs.set_state(desk.conn, user, run_id, change, T0)
+
+
+def test_a_picked_option_that_my_live_run_uses_blocks_the_preview() -> None:
+    """켤 때야 알면 토큰을 이미 쓴 뒤다. 그래서 미리보기가 고른 옵션 종목을 내 켜진 전략이 쓰면
+    symbol_in_use로 막는다. 멈춘 실행과 남의 실행은 막지 않는다."""
+    desk = option_desk()
+    holding_option(desk, desk.user, "done", "stopped")
+    holding_option(desk, desk.other, "theirs", "running")
+    go(desk, OPTION_REQUEST)
+    holding_option(desk, desk.user, "mine", "running")
+
+    with pytest.raises(StartRefused) as caught:
+        go(desk, OPTION_REQUEST)
+
+    assert caught.value.rule == SYMBOL_IN_USE
+    assert "B016C755(run_id mine)" in caught.value.message
+    assert len(desk.tokens()) == 1
+    assert desk.audits()[-1][2]["outcome"] == "refused"

@@ -5,8 +5,9 @@
   통과해야 보낸다. `place_auto`(실행 중인 전략)는 같은 리스크 규칙에 승인 범위 규칙
   (`guard.strategy_scope.evaluate_scope`)을 더 지나야 보낸다. 사람 승인은 `start_strategy` 한 번.
   `place_leg`(옵션 묶음의 다리, M6)는 같은 리스크 규칙을 묶음과 함께 지난다. 순서를 짜는
-  `services.combos.ComboService`가 부르고, 사람 승인은 묶음 토큰 한 번이다. 보내기 직전에 그
-  실행이 아직 묶음을 쥐고 있고 다리 주문이 실행이 본 그대로인지 잠금 안에서 확인한다(`LegClaim`).
+  `services.combos.ComboService`가 부르고, 사람 승인은 묶음 토큰 한 번이다. 자동 묶음(M7b)의
+  다리는 승인 범위 규칙도 지난다(사람 승인은 `start_strategy` 한 번). 보내기 직전에 그 실행이 아직
+  묶음을 쥐고 있고 다리 주문이 실행이 본 그대로인지 잠금 안에서 확인한다(`LegClaim`).
 - 취소를 보내는 곳은 `cancel` 하나다. 전략은 `cancel_run_order`로 자기 주문만 취소한다.
 - 응답을 받지 못한 주문(시간 초과, HTTP 5xx·408)은 `UNKNOWN`으로 두고 다시 보내지 않는다.
   오늘 주문 내역과 맞춰 보아 하나로 정해질 때만 주문번호를 붙인다. 그 종목에 `UNKNOWN`이
@@ -690,9 +691,9 @@ class OrderService:
         detail: dict[str, JsonValue] = {"order": _order_json(order), "run_id": run.run_id}
         async with self._lock(user_id):
             try:
-                _, decision, account = await self._check(user_id, order)
+                contract, decision, account = await self._check(user_id, order)
                 position = net_position(account.positions, order.symbol)
-                scope = evaluate_scope(ScopeInput(run, order, position, self._clock()))
+                scope = evaluate_scope(ScopeInput(run, order, position, self._clock(), contract))
                 if scope.rule is not None:
                     raise RiskBlocked(scope.rule, scope.message)
             except Exception as exc:
@@ -738,9 +739,9 @@ class OrderService:
         claim: LegClaim,
         combo: ComboContext,
         order: OrderRequest,
-        shown: Sequence[str],
+        approved: Sequence[str] | RunSnapshot,
     ) -> StoredOrder:
-        """옵션 묶음의 다리 하나. 쥔 기한 늘리기 → 검사(묶음과 함께) → 쥔 것 확인 → 전송.
+        """옵션 묶음의 다리 하나. 기한 늘리기 → 검사(묶음과 함께) → 승인 대조 → 쥔 것 확인 → 전송.
 
         확인 토큰과 승인 창은 묶음에 한 번이다. 잠금에 들어서면 묶음 기한을 claim.held에서
         claim.until로 늘린다(쥔 값이 같을 때만). 보내기 바로 앞에서 아직 claim.until로 쥐고 있고
@@ -748,31 +749,48 @@ class OrderService:
         아무것도 보내지 않는다. 잠금을 기다리거나 검사하는 동안 기한이 지나 다른 실행이 묶음을
         쥐었다는 뜻이다. `LeaseLost`가 아닌 결과에서는 쥔 기한이 claim.until이다.
 
-        shown은 사람이 묶음 승인 창에서 본 경고다. 그 밖의 경고가 생기면 보내지 않는다. 막히거나
-        응답을 받지 못하면 `place`와 같은 예외다. 다시 보낼지는 부른 쪽이 주문 내역을 보고 정한다.
+        approved는 무엇이 이 다리를 승인했는가다. 사람이 낸 묶음(`place_combo`)이면 사람이 묶음 승인
+        창에서 본 경고이고, 그 밖의 경고가 생기면 보내지 않는다. 자동 묶음(M7b)이면 그 묶음을 낸
+        실행의 지금 모습이고, `place_auto`처럼 승인 범위 규칙을 지나야 보낸다. 경고는 막지 않고 감사
+        로그에 남긴다(사람 승인은 `start_strategy` 한 번). 다리 행에는 run_id와 combo_id가 둘 다
+        남는다. 막히거나 응답을 받지 못하면 `place`와 같은 예외다. 다시 보낼지는 부른 쪽이 주문
+        내역을 보고 정한다.
         """
         self._require_enabled()
         started = time.perf_counter_ns()
+        run_id = approved.run_id if isinstance(approved, RunSnapshot) else None
         detail: dict[str, JsonValue] = {"order": _order_json(order), "combo_id": claim.combo_id}
+        if run_id is not None:
+            detail["run_id"] = run_id
         async with self._lock(user_id):
             try:
                 if not combos.renew(self._conn, user_id, claim.combo_id, claim.held, claim.until):
                     raise LeaseLost()
-                _, decision, _ = await self._check(user_id, order, combo)
-                new = [warning for warning in decision.warnings if warning not in shown]
-                if new:
-                    raise RiskBlocked(
-                        WARNING_CHANGED,
-                        f"묶음을 확인한 뒤 새 경고가 생겼습니다: {' '.join(new)} "
-                        "다시 미리보기 해 주세요.",
+                contract, decision, account = await self._check(user_id, order, combo)
+                if isinstance(approved, RunSnapshot):
+                    position = net_position(account.positions, order.symbol)
+                    now = self._clock()
+                    scope = evaluate_scope(
+                        ScopeInput(approved, order, position, now, contract, combo)
                     )
+                    if scope.rule is not None:
+                        raise RiskBlocked(scope.rule, scope.message)
+                    detail["warnings"] = list[JsonValue](decision.warnings)
+                else:
+                    new = [warning for warning in decision.warnings if warning not in approved]
+                    if new:
+                        raise RiskBlocked(
+                            WARNING_CHANGED,
+                            f"묶음을 확인한 뒤 새 경고가 생겼습니다: {' '.join(new)} "
+                            "다시 미리보기 해 주세요.",
+                        )
                 if not combos.holds(self._conn, user_id, claim.combo_id, claim.until, claim.sent):
                     raise LeaseLost()
             except Exception as exc:
                 self._audit(user_id, "order.place", detail | failure(exc), started)
                 raise
             try:
-                origin = Origin(combo_id=claim.combo_id)
+                origin = Origin(run_id=run_id, combo_id=claim.combo_id)
                 stored = await self._submit(user_id, order, detail, started, origin)
             except asyncio.CancelledError:
                 cancelled: dict[str, JsonValue] = {"outcome": "unknown", "cancelled": True}
@@ -832,6 +850,21 @@ class OrderService:
         """오늘 `UNKNOWN` 주문을 주문 내역과 맞춰 본다. 하나로 정해질 때만 주문번호를 붙인다."""
         async with self._lock(user_id):
             await self._reconcile(user_id)
+
+    async def upper_limit(self, user_id: UserId, symbol: str) -> Decimal | None:
+        """걸어 둔 시장가 매수의 프리미엄을 셀 상한가: 오늘 시세와 마스터의 상한가 중 큰 값.
+
+        사용자 프리미엄 규칙(`_option_book`)이 걸린 시장가 옵션 매수를 세는 값과 같다. 실행기가
+        `RunSnapshot.premium_today`를 셀 때 부른다. 종목이나 시세를 읽지 못하면 None이다.
+        """
+        try:
+            master = await self._domestic.contract(symbol)
+        except MasterUnavailable:
+            return None
+        quote = None if master is None else await self._quote(user_id, symbol, {})
+        if master is None or quote is None:
+            return None
+        return _todays_limit(master, quote).upper_limit
 
     # ---- 안쪽 -----------------------------------------------------------
 

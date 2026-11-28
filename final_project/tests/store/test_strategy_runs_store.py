@@ -2,10 +2,10 @@
 
 import sqlite3
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
-from nh_mcp.domain import ModelHash, StrategyScope, UserId
+from nh_mcp.domain import ModelHash, OptionScope, OptionSet, StrategyScope, UserId
 from nh_mcp.store import db, strategy_runs, users
 from nh_mcp.store.strategy_runs import MAX_EVENTS, Change, RunEvent, StrategyRun
 
@@ -47,6 +47,88 @@ def test_a_run_reads_back_exactly_as_it_was_started() -> None:
     text = conn.execute("SELECT streams, scope FROM strategy_runs").fetchone()
     assert text[0] == '{"A":["minute"],"B":["day","tick"]}'
     assert '"daily_loss":"123456.5"' in text[1]
+
+
+def test_an_option_scope_reads_back_with_the_premium_as_a_string() -> None:
+    conn, a, _ = setup()
+    scope = replace(SCOPE, on_expiry="liquidate", options=OptionScope(False, Decimal("1250000.50")))
+
+    strategy_runs.insert(conn, replace(a_run(a), scope=scope))
+
+    row = strategy_runs.get(conn, a, "r1")
+    assert row is not None and row.run.scope == scope
+    text = conn.execute("SELECT scope FROM strategy_runs").fetchone()[0]
+    assert '"options":{"premium_daily":"1250000.50","sell":false}' in text
+    assert '"on_expiry":"liquidate"' in text
+
+
+def test_an_option_run_reads_back_its_range_and_the_symbols_picked_at_start() -> None:
+    """옵션 실행의 종목은 흐름 종목과 켤 때 고른 옵션 종목의 합이다(`symbols`)."""
+    conn, a, _ = setup()
+    december = OptionSet(
+        date(2026, 12, 10), (Decimal("750"), Decimal("752.5")), frozenset({"call"})
+    )
+    run = replace(
+        a_run(a),
+        streams={"A016C000": frozenset({"minute"})},
+        options=december,
+        option_symbols=frozenset({"B016C752", "B016C750"}),
+    )
+
+    strategy_runs.insert(conn, run)
+
+    row = strategy_runs.get(conn, a, "r1")
+    assert row is not None and row.run == run
+    assert row.run.symbols == {"A016C000", "B016C750", "B016C752"}
+    text = conn.execute("SELECT options, option_symbols FROM strategy_runs").fetchone()
+    assert text == (
+        '{"expiry":"2026-12-10","kinds":["call"],"strikes":["750","752.5"]}',
+        '["B016C750","B016C752"]',
+    )
+
+
+def test_a_futures_run_has_no_range_and_only_its_stream_symbols() -> None:
+    conn, a, _ = setup()
+
+    strategy_runs.insert(conn, a_run(a))
+
+    row = strategy_runs.get(conn, a, "r1")
+    assert row is not None
+    assert (row.run.options, row.run.option_symbols) == (None, frozenset())
+    assert row.run.symbols == {"A", "B"}
+    assert conn.execute("SELECT options, option_symbols FROM strategy_runs").fetchone() == (
+        None,
+        "[]",
+    )
+
+
+def test_a_run_started_before_option_scopes_reads_as_hold_without_options() -> None:
+    conn, a, _ = setup()
+    strategy_runs.insert(conn, a_run(a))
+    # M7b 전에 저장한 범위 JSON(on_expiry·options 칸이 없다).
+    old = (
+        '{"daily_loss":"123456.5","daily_orders":7,"expires_at":"2026-12-03T01:00:00+00:00",'
+        '"max_position":3,"mode":"suggest","on_loss":"liquidate","quantity":2}'
+    )
+    with conn:
+        conn.execute("UPDATE strategy_runs SET scope = ?", (old,))
+
+    row = strategy_runs.get(conn, a, "r1")
+    assert row is not None
+    assert row.run.scope == SCOPE
+    assert (row.run.scope.on_expiry, row.run.scope.options) == ("hold", None)
+
+
+def test_a_run_stopped_for_a_partly_filled_combo_reads_back_its_reason() -> None:
+    conn, a, _ = setup()
+    strategy_runs.insert(conn, a_run(a))
+
+    assert strategy_runs.set_state(
+        conn, a, "r1", Change("starting", "stopped", "combo_partial"), NOW
+    )
+
+    row = strategy_runs.get(conn, a, "r1")
+    assert row is not None and (row.state, row.reason) == ("stopped", "combo_partial")
 
 
 def test_rows_are_split_by_user() -> None:

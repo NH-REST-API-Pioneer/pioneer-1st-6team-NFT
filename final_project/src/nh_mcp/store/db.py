@@ -137,6 +137,8 @@ CREATE TABLE IF NOT EXISTS tick_recordings (
 # 자동 실행(M4b). 실행 하나가 한 줄이고 켠 뒤에 바뀌는 칸은 state·reason·stopped_at·session_id·
 # last_event_at뿐이다. 상태는 runner/machine.py의 전이 표로만 바꾼다. session_id는 서버가 다시 뜰 때
 # 남은 전략 컨테이너를 닫으려고 둔다. strategy_events는 실행마다 최근 것만 남기는 기록이다.
+# options(승인한 옵션 종목 묶음의 범위, 정렬 JSON)와 option_symbols(켤 때 고른 종목, 정렬 JSON
+# 목록)는 M7b에 늘어난 맨 뒤 칸이다. 선물 전략은 NULL·빈 목록이다.
 STRATEGY_RUNS = """
 CREATE TABLE IF NOT EXISTS strategy_runs (
     run_id TEXT PRIMARY KEY,
@@ -152,7 +154,9 @@ CREATE TABLE IF NOT EXISTS strategy_runs (
     started_at TEXT NOT NULL,
     stopped_at TEXT,
     session_id TEXT,
-    last_event_at TEXT
+    last_event_at TEXT,
+    options TEXT,
+    option_symbols TEXT
 );
 CREATE INDEX IF NOT EXISTS strategy_runs_by_user_state ON strategy_runs (user_id, state);
 CREATE TABLE IF NOT EXISTS strategy_events (
@@ -201,7 +205,8 @@ CREATE TABLE IF NOT EXISTS option_holdings (
 
 # 옵션 묶음(M6, store/combos.py). 묶음 하나가 한 줄이다. request·plan은 서비스가 쓴 JSON이고 상태는
 # 다리 주문(orders.combo_id)에서 계산한다. lease_until은 실행이 묶음을 쥐고 있는 동안만 채운다.
-# 옛 DB에는 이 표가 없어 SCHEMA가 새로 만든다.
+# run_id(M7b)는 자동 묶음을 낸 전략 실행이고 맨 뒤 칸이다. 사람이 낸 묶음은 NULL이다. M6 전의 DB에는
+# 이 표가 없어 SCHEMA가 새로 만든다.
 COMBOS = """
 CREATE TABLE IF NOT EXISTS combos (
     id TEXT PRIMARY KEY,
@@ -210,7 +215,8 @@ CREATE TABLE IF NOT EXISTS combos (
     request TEXT NOT NULL,
     plan TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    lease_until TEXT
+    lease_until TEXT,
+    run_id TEXT
 );
 CREATE INDEX IF NOT EXISTS combos_by_user ON combos (user_id);
 """
@@ -264,6 +270,10 @@ _NEW_SHAPE = {"confirm_tokens": "'combo'", "backtest_runs": "streams"}
 #   그대로 둔다.
 # - backtest_runs(M7a): 옵션 범위 칸이 없다. 옛 행은 모두 옵션 없는 실행이라 NULL이 맞고, 그래서
 #   preview_strategy의 근거로 그대로 남는다. 지우고 다시 만드는 표에는 더하지 않는다.
+# - strategy_runs(M7b): 옵션 범위·고른 옵션 종목 칸이 없다. 옛 행은 모두 선물 전략이라 NULL이 맞다
+#   (읽으면 범위 없음·옵션 종목 없음). 일시정지·멈춘 행과 그 기록은 그대로 남는다.
+# - combos(M7b): 자동 묶음을 낸 실행 칸이 없다. 옛 행은 모두 사람이 place_combo로 낸 묶음이라 NULL이
+#   맞다.
 _NEW_COLUMNS = (
     ("orders", "run_id", "TEXT"),
     ("orders", "combo_id", "TEXT"),
@@ -272,6 +282,9 @@ _NEW_COLUMNS = (
     ("risk_limits", "option_max_short", "INTEGER"),
     ("risk_limits", "option_max_combo_loss", "TEXT"),
     ("backtest_runs", "options", "TEXT"),
+    ("strategy_runs", "options", "TEXT"),
+    ("strategy_runs", "option_symbols", "TEXT"),
+    ("combos", "run_id", "TEXT"),
 )
 
 

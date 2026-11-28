@@ -14,12 +14,12 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import httpx2
 import pytest
 from conftest import Serve
-from fakes import FakeMaster, FakeSandbox, auto_run_on, mcp_token
+from fakes import FakeSandbox, auto_run_on, mcp_token, options_on
 from fastmcp import Client
 from fastmcp.client.elicitation import ElicitResult
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
@@ -42,6 +42,9 @@ from nh_mcp.auth.access import AccessPolicy, make_gate
 from nh_mcp.domain import (
     JsonValue,
     ModelHash,
+    OptionLimits,
+    OptionSet,
+    RiskLimits,
     SessionFailed,
     SessionJob,
     Streams,
@@ -62,17 +65,19 @@ from nh_mcp.server import build_server
 from nh_mcp.services.backtest import BacktestService, Sources, code_hash, run_key
 from nh_mcp.services.options import OptionService
 from nh_mcp.services.queries import QueryService
+from nh_mcp.services.runs import Liquidation, Standing
 from nh_mcp.services.strategy import (
     MAX_LISTED_EVENTS,
     MAX_LISTED_RUNS,
     MAX_RUN_USERS,
     MAX_RUNS_PER_USER,
     StrategyService,
+    StrategySources,
 )
-from nh_mcp.store import confirm_tokens, features, strategy_runs, users
+from nh_mcp.store import confirm_tokens, features, limits, strategy_runs, users
 from nh_mcp.store.backtests import SUCCESS, NewRun, record
 from nh_mcp.store.confirm_tokens import NewToken
-from nh_mcp.store.strategy_runs import Change, RunEvent, RunState, StrategyRun
+from nh_mcp.store.strategy_runs import REASONS, Change, RunEvent, RunState, StrategyRun
 from nh_mcp.tools.backtest import register_backtest_tools
 from nh_mcp.tools.context import ToolContext
 from nh_mcp.tools.features import FeatureGate
@@ -120,10 +125,13 @@ class Bench:
         self.sessions = rig.sessions if sessions is None else sessions
         self.conn, timer = rig.conn, rig.timer
         rig.exchange.market_price = lambda _symbol, _side: PRICE
-        master = DomesticMaster(timer, httpx2.MockTransport(FakeMaster()))
+        # 실행기와 같은 가짜 마스터를 읽는다(종목 마스터 캐시는 따로라 실행기는 켤 때 처음 받는다).
+        master = DomesticMaster(timer, httpx2.MockTransport(rig.master))
         domestic = DomesticMarket(rig.pool, master, timer)
         self.models = ModelStore(tmp_path / "models", self.conn, timer)
-        self.strategies = StrategyService(self.conn, timer, domestic, self.models, rig.runner)
+        self.options = OptionService(self.conn, timer, DomesticOptions(rig.pool, master, timer))
+        sources = StrategySources(domestic, self.models, self.options)
+        self.strategies = StrategyService(self.conn, timer, sources, rig.runner)
         allowed = frozenset({"a@example.com", "b@example.com"})
         gate = make_gate(AccessPolicy(False, allowed), self.conn, timer)
         self.mcp = build_server(StaticTokenVerifier(TOKENS), gate, clock=timer)
@@ -136,7 +144,7 @@ class Bench:
             DomesticProducts(rig.pool, timer),
             self.models,
             lambda: rig.recorder.store,
-            OptionService(self.conn, timer, DomesticOptions(rig.pool, master, timer)),
+            self.options,
         )
         sandbox = SandboxClient(
             "http://executor.test", "t" * 40, transport=httpx2.MockTransport(FakeSandbox())
@@ -146,10 +154,15 @@ class Bench:
         auto_run_on(self.conn, rig.user, rig.other)
 
     def backtested(
-        self, user: UserId, code: str = CODE, model: ModelHash | None = None, symbol: str = SYMBOL
+        self,
+        user: UserId,
+        code: str = CODE,
+        model: ModelHash | None = None,
+        symbol: str = SYMBOL,
+        options: OptionSet | None = None,
     ) -> None:
         streams: Streams = {symbol: frozenset({"minute"})}
-        key = run_key(code, {}, streams, model, None)
+        key = run_key(code, {}, streams, model, options)
         period = (date(2026, 11, 2), date(2026, 11, 30))
         run = NewRun(user, key, code, "{}", period, None, None, 5, SUCCESS, None)
         record(self.conn, run, T0)
@@ -783,7 +796,96 @@ def test_a_server_restart_pause_is_explained_and_stopping_it_makes_it_stopped(
     for part in ("get_account", "get_orders", "preview_strategy", "start_strategy"):
         assert part in data["explain"], part
     assert data["positions"] is None and data["pnl_today"] is None
+    assert data["positions_at_stop"] is None
     assert (stopped["data"]["state"], stopped["data"]["reason"]) == ("stopped", "user")
+
+
+def test_every_stop_reason_is_explained_in_the_status(serve: Serve, tmp_path: Path) -> None:
+    bench = Bench(tmp_path)
+    for reason in REASONS:
+        bench.live(bench.rig.user, reason, SYMBOL)
+        after: RunState = "paused" if reason == "server_restart" else "stopped"
+        change = Change("starting", after, reason)
+        assert strategy_runs.set_state(bench.conn, bench.rig.user, reason, change, T0)
+
+    async def scenario() -> dict[str, Any]:
+        async with bench.client(serve) as call:
+            return await call("get_strategy_status", {})
+
+    runs = {r["run_id"]: r for r in asyncio.run(scenario())["data"]["runs"]}
+
+    assert set(runs) == set(REASONS)
+    for reason, data in runs.items():
+        assert data["reason"] == reason
+        assert data["explain"], reason
+    assert "한쪽만 체결" in runs["combo_partial"]["explain"]
+
+
+def test_status_says_a_run_is_liquidating_and_shows_what_is_left_after_it_stops(
+    serve: Serve, tmp_path: Path
+) -> None:
+    """만료 정리(on_expiry=liquidate) 중에는 running이고 liquidating과 explain이 정리 중이라고 한다.
+    여기서는 정리 주문이 체결되지 않고 걸려 있어 20초 뒤 모르는 주문으로 멈춘다. 멈춘 뒤에는 남은
+    포지션이 stop 기록에 보인다."""
+    bench = Bench(tmp_path, by_minute({0: Target(1)}))
+    rig = bench.rig
+    rig.exchange.publish(SYMBOL, flat_bar(T0, "780.00"), timedelta(seconds=2))
+    expiry = after_minute(0)
+    payload = approval(MINUTE, scope(on_expiry="liquidate", expires_at=expiry))
+
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
+        async with bench.client(serve) as call:
+            run_id = await rig.runner.start(rig.user, payload, CODE, None)
+            await rig.timer.run_until(expiry - timedelta(seconds=1))
+            rig.exchange.market_price = lambda _symbol, _side: None
+            await rig.timer.run_until(expiry + timedelta(seconds=5))
+            during = await call("get_strategy_status", {"run_id": run_id})
+            await rig.timer.run_until(expiry + timedelta(minutes=1))
+            return during, await call("get_strategy_status", {"run_id": run_id})
+
+    during, after = asyncio.run(scenario())
+
+    data = during["data"]
+    assert (data["state"], data["reason"], data["liquidating"]) == ("running", None, "expired")
+    assert "정리하는 중" in data["explain"]
+    assert (data["positions"], data["positions_at_stop"]) == ({SYMBOL: 1}, None)
+    done = after["data"]
+    assert (done["state"], done["reason"], done["liquidating"]) == (
+        "stopped",
+        "unknown_order",
+        None,
+    )
+    [stop] = [e for e in done["events"] if e["kind"] == "stop"]
+    assert stop["detail"]["positions"] == done["positions_at_stop"] == {SYMBOL: 1}
+
+
+def test_every_liquidation_reason_is_explained_while_the_run_is_running(
+    serve: Serve, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """실행기가 정리 중이라고 하는 사유마다(손실 한도, 만료, 한쪽만 체결된 묶음 되돌리기) 상태가
+    liquidating과 그 설명을 보인다. 실행기의 장부만 정해 둔 값으로 바꾼다."""
+    bench = Bench(tmp_path)
+    reasons: dict[str, Liquidation | None] = {f"r-{r}": r for r in get_args(Liquidation.__value__)}
+    reasons["calm"] = None
+    for run_id in reasons:
+        bench.live(bench.rig.user, run_id, SYMBOL, "running")
+
+    def standing(_user: UserId, run_id: str) -> Standing:
+        return Standing({SYMBOL: 1}, Decimal(0), reasons[run_id])
+
+    monkeypatch.setattr(bench.rig.runner, "standing", standing)
+
+    async def scenario() -> dict[str, Any]:
+        async with bench.client(serve) as call:
+            return await call("get_strategy_status", {})
+
+    runs = {r["run_id"]: r for r in asyncio.run(scenario())["data"]["runs"]}
+
+    assert {run_id: r["liquidating"] for run_id, r in runs.items()} == reasons
+    calm = runs["calm"]["explain"]
+    explained = {r["explain"] for run_id, r in runs.items() if run_id != "calm"}
+    assert len(explained) == len(reasons) - 1 and calm not in explained
+    assert "되돌리는 중" in runs["r-combo_partial"]["explain"]
 
 
 def test_status_lists_my_latest_twenty_only(serve: Serve, tmp_path: Path) -> None:
@@ -901,3 +1003,137 @@ def test_backtest_preview_start_order_status_and_stop(serve: Serve, tmp_path: Pa
     assert (out["stop"]["data"]["state"], out["stop"]["data"]["reason"]) == ("stopped", "user")
     [listed] = out["listed"]["data"]["runs"]
     assert (listed["state"], listed["orders_today"], listed["positions"]) == ("stopped", 1, None)
+
+
+# ---- 옵션 전략(M7b) -----------------------------------------------------------
+
+OPTION_MASTER = Path(__file__).resolve().parents[1] / "fixtures" / "master" / "kospi200_options.mst"
+LOW_CALLS = OptionSet(date(2026, 12, 10), (Decimal("750"), Decimal("755")), frozenset({"call"}))
+OPTION_LIMITS = RiskLimits(Decimal("5000000"), 3, 2, OptionLimits(Decimal("1000000"), 10, 0))
+# 미리보기 뒤 상장된 행사가 역할(미리보기 때 마스터에서 뺀다).
+LISTED_LATER = "B016C752"
+
+
+def option_preview_args() -> dict[str, Any]:
+    arguments = preview_args()
+    arguments["strategy"]["options"] = {
+        "expiry": "2026-12-10",
+        "strikes": ["750", "755"],
+        "kinds": ["call"],
+    }
+    arguments["scope"] |= {
+        "on_expiry": "liquidate",
+        "options": {"sell": False, "premium_daily": "500000"},
+    }
+    return arguments
+
+
+def test_an_option_strategy_is_approved_as_a_range_and_picked_again_at_start(
+    serve: Serve, tmp_path: Path
+) -> None:
+    """미리보기는 두 종목을 고르고 승인 창에 범위·매도·프리미엄·만료 정리를 보인다. 그 뒤 상장된
+    행사가도 범위 안이라 켤 때 들어간다. 실행의 종목(장부)은 흐름 종목과 고른 옵션 종목이다."""
+    bench = Bench(tmp_path)
+    rig = bench.rig
+    rows = OPTION_MASTER.read_text(encoding="utf-8").splitlines(keepends=True)
+    rig.master.extra["fut_opt"] = "".join(r for r in rows if f";{LISTED_LATER};" not in r)
+    options_on(bench.conn, rig.user)
+    limits.put(bench.conn, rig.user, "domestic", OPTION_LIMITS, T0)
+    bench.backtested(rig.user, options=LOW_CALLS)
+    window = Window("accept")
+
+    async def scenario() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        async with bench.client(serve, window=window) as call:
+            previewed = await call("preview_strategy", option_preview_args())
+            assert previewed["ok"] is True, previewed
+            rig.master.extra["fut_opt"] = "".join(rows)
+            token = previewed["data"]["confirm_token"]
+            started = await call("start_strategy", {"confirm_token": token})
+            assert started["ok"] is True, started
+            status = await call("get_strategy_status", {"run_id": started["data"]["run_id"]})
+            return previewed, started, status
+
+    previewed, started, status = asyncio.run(scenario())
+
+    assert "옵션 2026-12-10 만기 · 행사가 750~755 · 콜 · 2종목" in previewed["data"]["summary"]
+    (message,) = window.messages
+    for part in (
+        "옵션: 2026-12-10 만기 · 행사가 750~755 · 콜 · 2종목(켤 때 이 범위로 다시 고릅니다",
+        "만료 때 포지션 정리",
+        "새 옵션 매도 안 함",
+        "옵션 매수 프리미엄 하루 500,000원까지",
+    ):
+        assert part in message, part
+    data = started["data"]
+    picked = ["B016C750", LISTED_LATER, "B016C755"]
+    assert data["options"] == {"expiry": "2026-12-10", "strikes": ["750", "755"], "kinds": ["call"]}
+    assert data["option_symbols"] == picked
+    assert data["streams"] == {SYMBOL: ["minute"]}
+    assert data["scope"]["on_expiry"] == "liquidate"
+    assert data["scope"]["options"] == {"sell": False, "premium_daily": "500000"}
+    detail = status["data"]
+    assert detail["option_symbols"] == picked
+    assert detail["positions"] == dict.fromkeys([SYMBOL, *picked], 0)
+    [job] = bench.sessions.opened
+    assert set(job.streams) == {SYMBOL, *picked}
+
+
+def test_an_option_in_use_is_refused_before_the_window_and_the_token_is_kept(
+    serve: Serve, tmp_path: Path
+) -> None:
+    """미리보기 뒤에 내 다른 전략이 고른 옵션 종목(B016C752)을 쓰며 켜졌다. start_strategy는 승인
+    창을 띄우기 전에 범위를 다시 골라 symbol_in_use로 막고 토큰은 쓰지 않는다. 같은 범위의
+    미리보기도 이제 막힌다."""
+    bench = Bench(tmp_path)
+    rig = bench.rig
+    rig.master.extra["fut_opt"] = OPTION_MASTER.read_text(encoding="utf-8")
+    options_on(bench.conn, rig.user)
+    limits.put(bench.conn, rig.user, "domestic", OPTION_LIMITS, T0)
+    bench.backtested(rig.user, options=LOW_CALLS)
+    window = Window("accept")
+    other: Streams = {"A0173000": frozenset({"minute"})}
+    holder = StrategyRun(
+        "other",
+        rig.user,
+        "domestic",
+        other,
+        code_hash(CODE),
+        {},
+        None,
+        scope(),
+        T0,
+        LOW_CALLS,
+        frozenset({LISTED_LATER}),
+    )
+
+    async def scenario() -> tuple[str, dict[str, Any], dict[str, Any]]:
+        async with bench.client(serve, window=window) as call:
+            previewed = await call("preview_strategy", option_preview_args())
+            assert previewed["ok"] is True, previewed
+            strategy_runs.insert(bench.conn, holder)
+            token = previewed["data"]["confirm_token"]
+            started = await call("start_strategy", {"confirm_token": token})
+            return token, started, await call("preview_strategy", option_preview_args())
+
+    token, started, again = asyncio.run(scenario())
+
+    for refused in (started, again):
+        error = refused["error"]
+        assert (error["code"], error["rule"]) == ("RISK_BLOCKED", "symbol_in_use")
+        assert f"{LISTED_LATER}(run_id other)" in error["message"]
+    assert window.messages == [] and not bench.token_used(token)
+    assert bench.sessions.opened == []
+    assert [r.run.run_id for r in bench.runs()] == ["other"]
+
+
+def test_a_futures_strategy_answers_without_options(serve: Serve, tmp_path: Path) -> None:
+    bench = Bench(tmp_path)
+    bench.backtested(bench.rig.user)
+
+    result = started(serve, bench)
+
+    data = result["data"]
+    assert (data["options"], data["option_symbols"]) == (None, [])
+    assert (data["scope"]["on_expiry"], data["scope"]["options"]) == ("hold", None)
+    [job] = bench.sessions.opened
+    assert set(job.streams) == {SYMBOL}

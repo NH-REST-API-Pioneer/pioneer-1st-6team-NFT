@@ -3,7 +3,7 @@
 from datetime import date, timedelta
 from decimal import Decimal
 
-from nh_mcp.runner.book import Resting, RunBook, legs, track
+from nh_mcp.runner.book import Resting, RunBook, RunPremium, legs, track
 from nh_mcp.services.orders import same_order_no
 from nh_mcp.services.runs import NHOrder, NHOrderState
 
@@ -69,7 +69,7 @@ def row(filled: int, price: str | None, state: NHOrderState = "open", qty: int =
 
 
 def resting() -> Resting:
-    return Resting(1, "101", SYMBOL, "buy", 2, T0)
+    return Resting(1, "101", SYMBOL, "buy", 2, T0, None)
 
 
 def test_partial_fills_become_one_fill_each_at_its_own_price() -> None:
@@ -104,3 +104,57 @@ def test_a_cancelled_order_with_nothing_left_is_done_without_a_fill() -> None:
     found = track([resting()], [cancelled], T0, LIMIT, same_order_no)
 
     assert (found.fills, found.done, found.problem) == ([], {1}, None)
+
+
+# ---- 이 실행의 옵션 매수 프리미엄 ---------------------------------------------------------
+
+OPTION = "B016C750"
+
+
+def premium() -> RunPremium:
+    return RunPremium({OPTION: MULTIPLIER}, DAY)
+
+
+def test_the_runs_premium_counts_option_buy_fills_and_the_rest_of_resting_option_buys() -> None:
+    p = premium()
+    p.fill(DAY, OPTION, "buy", 2, Decimal("4.00"))
+    p.fill(DAY, OPTION, "sell", 1, Decimal("5.00"))
+    p.fill(DAY, SYMBOL, "buy", 1, Decimal("780.00"))
+    resting = [
+        Resting(1, "101", OPTION, "buy", 3, T0, Decimal("3.00"), filled=1),
+        Resting(2, "102", OPTION, "sell", 1, T0, Decimal("5.00")),
+        Resting(3, "103", SYMBOL, "buy", 1, T0, None),
+    ]
+
+    # 옵션 매수 체결 4.00 x 2 + 걸린 매수의 남은 2계약 x 3.00. 매도와 선물은 세지 않는다.
+    assert p.market_buys(resting) == []
+    assert p.today(DAY, resting, {}) == (Decimal("8.00") + Decimal("6.00")) * MULTIPLIER
+
+
+def test_a_resting_option_market_buy_needs_its_upper_limit() -> None:
+    p = premium()
+    resting = [Resting(1, "101", OPTION, "buy", 1, T0, None)]
+
+    assert p.market_buys(resting) == [OPTION]
+    assert p.today(DAY, resting, {OPTION: Decimal("6.00")}) == Decimal("6.00") * MULTIPLIER
+    assert p.today(DAY, resting, {OPTION: None}) is None
+    assert p.today(DAY, resting, {}) is None
+
+
+def test_the_runs_premium_starts_from_zero_on_the_day_a_fill_is_seen() -> None:
+    p = premium()
+    p.fill(DAY, OPTION, "buy", 1, Decimal("4.00"))
+    tomorrow = DAY + timedelta(days=1)
+    p.fill(tomorrow, OPTION, "buy", 1, Decimal("2.00"))
+
+    assert p.today(tomorrow, [], {}) == Decimal("2.00") * MULTIPLIER
+    assert p.today(tomorrow + timedelta(days=1), [], {}) == 0
+
+
+def test_an_option_buy_fill_at_zero_or_below_makes_that_day_unknown() -> None:
+    p = premium()
+    p.fill(DAY, OPTION, "buy", 1, Decimal("0"))
+    p.fill(DAY, OPTION, "buy", 1, Decimal("4.00"))
+
+    assert p.today(DAY, [], {}) is None
+    assert p.today(DAY + timedelta(days=1), [], {}) == 0

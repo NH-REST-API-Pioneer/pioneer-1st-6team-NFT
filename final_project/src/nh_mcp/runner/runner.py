@@ -2,14 +2,18 @@
 
 켜기(`start`, W5의 `start_strategy`가 소진한 승인 내용을 넘긴다):
 1. 승인 내용을 읽고 코드·모델 해시가 승인받은 것과 같은지 본다.
-2. 종목마다 틱·승수·거래 시간. 모르면 켜지 않는다.
-3. 계좌를 다 읽고, 실행할 종목에 보유·미체결이 없어야 한다. 전략의 `ctx.positions`는 0에서 시작해
+2. 옵션 전략이면 승인한 범위로 옵션 종목을 다시 고른다(미리보기와 같은 `resolve_options`, 그사이
+   새로 상장된 행사가도 범위 안이면 든다). 실행의 종목(`StrategyRun.symbols`)은 흐름 종목과 고른
+   옵션 종목이다. 고른 옵션 종목을 내 다른 실행이 하나라도 쓰면 켜지 않는다(흐름 종목은
+   StrategyService가 토큰을 쓰기 전에 봤다).
+3. 종목마다 틱·승수·거래 시간. 모르면 켜지 않는다.
+4. 계좌를 다 읽고, 실행할 종목에 보유·미체결이 없어야 한다. 전략의 `ctx.positions`는 0에서 시작해
    NH와 맞아야 하기 때문이다. 계좌를 모르면 켜지 않는다.
-4. 체결·호가 흐름이면 구독을 먼저 연다(데우는 동안 온 것은 구독에 쌓인다).
-5. 데울 데이터: 봉 실행은 NH 봉 가운데 지금까지 끝난 것의 마지막 두 거래일, 틱 실행은 오늘 저장한
+5. 체결·호가 흐름이면 구독을 먼저 연다(데우는 동안 온 것은 구독에 쌓인다).
+6. 데울 데이터: 봉 실행은 NH 봉 가운데 지금까지 끝난 것의 마지막 두 거래일, 틱 실행은 오늘 저장한
    체결·호가(구독을 연 시각 전, 가장 최근 WARMUP_TICKS개)와 지난 두 거래일 일봉. 넣는 순서는
-   백테스트와 같다.
-6. `starting`으로 남기고 세션을 연다 → 데울 이벤트를 넣는다(출력은 버리고 체결도 없다) → `running`.
+   백테스트와 같다. 옵션 종목은 1분봉 흐름처럼 같은 기간의 봉을 넣는다(봉이 없어도 켠다).
+7. `starting`으로 남기고 세션을 연다 → 데울 이벤트를 넣는다(출력은 버리고 체결도 없다) → `running`.
    세션이나 출력이 잘못되면 `stopped(sandbox_failed|invalid_output)`이고 켜기를 거절한다.
 
 서버가 뜰 때(`boot`) `starting`·`running`인 실행은 모두 `paused(server_restart)`가 되고 남은 세션을
@@ -21,7 +25,7 @@ import hashlib
 import logging
 import secrets
 import sqlite3
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Iterable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from typing import Literal
@@ -40,13 +44,15 @@ from nh_mcp.runner import machine
 from nh_mcp.runner.run import Deps, RunTask, Started, Stop, feed_one
 from nh_mcp.runner.timing import Timer, minute_floor, today
 from nh_mcp.sandbox.client import SandboxBusy, SandboxDown, SessionGone, SessionHandle
-from nh_mcp.services.backtest import code_hash, feed_order
+from nh_mcp.services.backtest import StrategyInvalid, code_hash, feed_order, with_option_streams
+from nh_mcp.services.orders import RiskBlocked
 from nh_mcp.services.queries import BrokerRejected, KeyMissing, Unavailable, UnknownSymbol
 from nh_mcp.services.runs import (
     Approved,
     Standing,
     StartRefused,
     SymbolInfo,
+    check_free,
     parse_approval,
     with_days,
 )
@@ -128,33 +134,37 @@ class Runner:
         now = self._timer.now()
         if now >= approved.scope.expires_at:
             raise _refuse("expired", "승인이 이미 만료됐습니다.")
-        infos = await self._infos(user_id, approved.streams)
-        await self._flat(user_id, approved.streams)
-        run_id = secrets.token_hex(8)
-        subs = _tick_subs(approved.streams)
-        live = await self._deps.feeds.open(user_id, run_id, subs) if subs else None
+        run = StrategyRun(
+            secrets.token_hex(8),
+            user_id,
+            "domestic",
+            approved.streams,
+            approved.code_hash,
+            approved.params,
+            approved.model_hash,
+            approved.scope,
+            now,
+            approved.options,
+            await self._options(user_id, approved),
+        )
+        # 흐름 종목은 StrategyService가 토큰을 쓰기 전에 봤다. 지금 고른 옵션 종목만 더 본다.
+        check_free(self._conn, user_id, run.option_symbols)
+        infos = await self._infos(user_id, run.symbols)
+        await self._flat(user_id, run.symbols)
+        subs = _tick_subs(run.streams)
+        live = await self._deps.feeds.open(user_id, run.run_id, subs) if subs else None
         try:
-            warm, last = await self._warm(user_id, approved.streams, now)
-            run = StrategyRun(
-                run_id,
-                user_id,
-                "domestic",
-                approved.streams,
-                approved.code_hash,
-                approved.params,
-                approved.model_hash,
-                approved.scope,
-                now,
-            )
+            streams = with_option_streams(run.streams, run.option_symbols)
+            warm, last = await self._warm(user_id, streams, now)
             handle = await self._begin(run, code, model, infos, warm)
         except BaseException:
             if live is not None:
                 await self._deps.feeds.close(live)
             raise
         task = RunTask(self._deps, Started(run, handle, infos, live, last), self._forget)
-        self._tasks[run_id] = task
+        self._tasks[run.run_id] = task
         task.start()
-        return run_id
+        return run.run_id
 
     async def stop(self, user_id: UserId, run_id: str) -> bool:
         """사용자가 끈다. 돌던 실행은 멈출 때까지 기다리고, 일시정지면 멈춤으로 바꾼다."""
@@ -203,9 +213,24 @@ class Runner:
             raise _refuse("not_approved_model", NOT_THE_MODEL)
         return approved
 
-    async def _infos(self, user_id: UserId, streams: Streams) -> dict[str, SymbolInfo]:
+    async def _options(self, user_id: UserId, approved: Approved) -> frozenset[str]:
+        """승인한 범위로 지금 다시 고른 옵션 종목. 선물 전략은 빈 집합이다."""
+        if approved.options is None:
+            return frozenset()
+        try:
+            return await self._deps.market.option_symbols(
+                user_id, approved.options, approved.streams
+            )
+        except RiskBlocked as exc:
+            raise _refuse(exc.rule, exc.message) from None
+        except StrategyInvalid as exc:
+            raise _refuse("option_range", exc.message) from None
+        except Unavailable:
+            raise _refuse("unavailable", "종목 정보를 받지 못했습니다.") from None
+
+    async def _infos(self, user_id: UserId, symbols: Iterable[str]) -> dict[str, SymbolInfo]:
         infos: dict[str, SymbolInfo] = {}
-        for symbol in sorted(streams):
+        for symbol in sorted(symbols):
             try:
                 info = await self._deps.market.symbol(user_id, symbol)
             except UnknownSymbol:
@@ -217,8 +242,9 @@ class Runner:
             infos[symbol] = info
         return infos
 
-    async def _flat(self, user_id: UserId, streams: Streams) -> None:
-        """실행할 종목에 보유·미체결이 없어야 한다. 계좌를 다 읽지 못하면 켜지 않는다."""
+    async def _flat(self, user_id: UserId, symbols: frozenset[str]) -> None:
+        """실행할 종목(옵션 종목 포함)에 보유·미체결이 없어야 한다. 계좌를 다 읽지 못하면 켜지
+        않는다."""
         try:
             account = await self._deps.market.account(user_id)
         except KeyMissing:
@@ -227,9 +253,9 @@ class Runner:
             raise _refuse("account_unknown", "계좌를 읽지 못해 켜지 않습니다.") from None
         if not account.complete:
             raise _refuse("account_unknown", "계좌를 다 읽지 못해 켜지 않습니다.")
-        held = sorted({p.symbol for p in account.positions if p.symbol in streams and p.quantity})
+        held = sorted({p.symbol for p in account.positions if p.symbol in symbols and p.quantity})
         waiting = sorted(
-            {o.symbol for o in account.open_orders if o.symbol in streams and o.remaining_quantity}
+            {o.symbol for o in account.open_orders if o.symbol in symbols and o.remaining_quantity}
         )
         if held or waiting:
             names = ", ".join(sorted({*held, *waiting}))
@@ -319,7 +345,7 @@ class Runner:
         job = SessionJob(
             code=code,
             params=run.params,
-            streams=run.streams,
+            streams=with_option_streams(run.streams, run.option_symbols),
             max_position=run.scope.max_position,
             terms={s: info.terms for s, info in infos.items()},
             contracts={s: info.contract for s, info in infos.items()},

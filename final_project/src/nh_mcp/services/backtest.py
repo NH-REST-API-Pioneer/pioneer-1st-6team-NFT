@@ -14,7 +14,7 @@
 
 전략 코드는 이 프로세스에서 실행하거나 파싱하지 않는다. 해시하고 저장하고 실행기로 넘기기만 한다.
 모델 파일도 열어 보지 않는다. 그 사용자의 파일 바이트를 읽어 실행기로 넘기기만 한다.
-순서: 입력 크기 → "옵션" 기능(옵션 종목 묶음이 있을 때) → 옵션 고르기 → 흐름 종목(국내 선물만) →
+순서: 입력 크기 → 옵션 고르기(`resolve_options`, "옵션" 기능이 먼저) → 흐름 종목(국내 선물만) →
 사용자별 자리 → 모델 파일 → 데이터 → 데이터 양 → 틱 크기 → 실행기 → 성과 → 기록.
 성과는 실행기가 돌려준 출력으로 서버가 체결 계산을 다시 돌려 낸다. 실행기의 계산을 믿지 않는다.
 틱 크기를 데이터보다 나중에 본다. 틱 표는 키가 없을 때 None을 돌려주므로, 먼저 보면 키 없음이
@@ -48,6 +48,8 @@ from nh_mcp.domain import (
     SymbolTerms,
     TickEvent,
     UserId,
+    option_set_data,
+    strike_text,
 )
 from nh_mcp.markets.domestic import CandleSeries, Interval
 from nh_mcp.markets.domestic_products import DomesticProducts
@@ -109,12 +111,14 @@ NO_MODEL = (
     "그런 모델 파일이 없습니다. 사용자가 모델 파일 화면(/models)에 올린 파일의 SHA-256을 "
     "strategy.model에 넣어 주세요."
 )
-OPTION_BACKTEST_OFF = (
-    "옵션 묶음이 꺼져 있어 옵션 백테스트(data.options)를 할 수 없습니다. 사용자가 등록 화면의 "
+# 옵션 종목 묶음 문구. field는 범위를 받은 칸 이름이다(백테스트 data.options, 미리보기·켜기
+# strategy.options).
+OPTIONS_SWITCH_OFF = (
+    "옵션 묶음이 꺼져 있어 옵션 종목 묶음({field})을 쓸 수 없습니다. 사용자가 등록 화면의 "
     "'옵션' 스위치를 켜야 합니다(AI는 켤 수 없습니다)."
 )
 OPTIONS_WITH_TICKS = (
-    'data.options의 옵션 종목은 1분봉("minute")으로만 들어가 "tick"·"book" 흐름과 같이 넣을 수 '
+    '{field}의 옵션 종목은 1분봉("minute")으로만 들어가 "tick"·"book" 흐름과 같이 넣을 수 '
     '없습니다. streams를 "minute"·"day"로 바꿔 주세요.'
 )
 PAST_EXPIRY = (
@@ -122,21 +126,23 @@ PAST_EXPIRY = (
     "행사·소멸 손익은 계산하지 않습니다. data.end를 만기일 이전으로 해 주세요."
 )
 NOT_AN_EXPIRY = (
-    "data.options.expiry({expiry})는 종목 마스터의 코스피200 월물 옵션 만기가 아닙니다. "
+    "{field}.expiry({expiry})는 종목 마스터의 코스피200 월물 옵션 만기가 아닙니다. "
     "get_option_chain 결과의 expiries에서 고르세요."
 )
 NONE_IN_RANGE = (
-    "data.options의 범위(만기 {expiry}, 행사가 {low}~{high}, {kinds})에 맞는 코스피200 월물 옵션이 "
+    "{field}의 범위(만기 {expiry}, 행사가 {low}~{high}, {kinds})에 맞는 코스피200 월물 옵션이 "
     "없습니다. get_option_chain으로 행사가를 보고 범위를 고쳐 주세요."
 )
 TOO_MANY_OPTIONS = (
-    "data.options의 범위에 맞는 옵션이 {count}개라 {cap}개를 넘습니다. 행사가 범위를 좁히거나 "
+    "{field}의 범위에 맞는 옵션이 {count}개라 {cap}개를 넘습니다. 행사가 범위를 좁히거나 "
     "kinds를 하나로 줄여 주세요."
 )
 IN_BOTH = (
-    "streams와 data.options에 같은 종목이 있습니다: {symbols}. 옵션 종목은 data.options로만 넣고 "
+    "streams와 {field}에 같은 종목이 있습니다: {symbols}. 옵션 종목은 {field}로만 넣고 "
     "streams에서 빼 주세요."
 )
+# backtest_strategy에서 옵션 종목 묶음을 받는 칸.
+DATA_OPTIONS = "data.options"
 TICK_EXAMPLE = "strategy://examples/tick-momentum"
 MIXED = (
     '"tick"·"book"과 "minute"(1분봉)은 한 백테스트에 같이 넣을 수 없습니다. 실시간에서는 1분봉이 '
@@ -324,24 +330,9 @@ def streams_key(streams: Streams) -> str:
     return _canonical(streams_data(streams))
 
 
-def _strike(value: Decimal) -> str:
-    """행사가 문자열. 정규화해서 "745"와 "745.0"이 같게 쓴다."""
-    return format(value.normalize(), "f")
-
-
-def options_data(options: OptionSet) -> dict[str, JsonValue]:
-    """옵션 종목 묶음의 범위를 JSON 값으로. 종류는 이름 순이다."""
-    low, high = options.strikes
-    return {
-        "expiry": options.expiry.isoformat(),
-        "strikes": [_strike(low), _strike(high)],
-        "kinds": [*sorted(options.kinds)],
-    }
-
-
 def options_key(options: OptionSet | None) -> str | None:
     """옵션 종목 묶음을 비교·저장하는 문자열. 고른 종목이 아니라 범위다. 없으면 None."""
-    return None if options is None else _canonical(options_data(options))
+    return None if options is None else _canonical(option_set_data(options))
 
 
 def run_key(
@@ -393,15 +384,9 @@ def check_streams(streams: Streams) -> str | None:
     return None
 
 
-def check_options(
-    options: OptionSet | None, streams: Streams, period: tuple[date, date]
-) -> str | None:
-    """옵션 종목 묶음을 이 흐름·기간과 같이 돌릴 수 있으면 None, 아니면 알려 줄 문장."""
-    if options is None:
-        return None
-    if tick_run(streams):
-        return OPTIONS_WITH_TICKS
-    if period[1] > options.expiry:
+def check_options(options: OptionSet | None, period: tuple[date, date]) -> str | None:
+    """옵션 종목 묶음을 이 기간과 같이 돌릴 수 있으면 None, 아니면 알려 줄 문장."""
+    if options is not None and period[1] > options.expiry:
         return PAST_EXPIRY.format(expiry=options.expiry.isoformat())
     return None
 
@@ -446,6 +431,52 @@ async def futures(queries: QueryService, streams: Streams) -> list[Contract]:
             raise StrategyInvalid(f"{NOT_FUTURE} (선물이 아닌 종목: {symbol})")
         contracts.append(contract)
     return contracts
+
+
+async def resolve_options(
+    switch: OptionService, user_id: UserId, wanted: OptionSet, streams: Streams, field: str
+) -> list[Contract]:
+    """옵션 종목 묶음의 범위로 마스터에서 고른 코스피200 월물 옵션((행사가, 종류) 순).
+
+    백테스트, 미리보기, 켜기가 이 함수 하나로 고른다. field는 범위를 받은 칸 이름(문구에 쓴다)이다.
+    틱 실행과 섞임 → "옵션" 기능(NH·마스터를 부르기 전) → 마스터의 그 만기 → 범위 안 종목 →
+    MAX_OPTIONS개 → 흐름 종목과 겹침 순으로 본다. 막히면 RiskBlocked(options_off)나
+    StrategyInvalid, 마스터를 못 받으면 Unavailable.
+    """
+    if tick_run(streams):
+        raise StrategyInvalid(OPTIONS_WITH_TICKS.format(field=field))
+    switch.require_options(user_id, OPTIONS_SWITCH_OFF.format(field=field))
+    listed = await switch.monthly(wanted.expiry)
+    expiry = wanted.expiry.isoformat()
+    if not listed:
+        raise StrategyInvalid(NOT_AN_EXPIRY.format(field=field, expiry=expiry))
+    picked = pick_options(listed, wanted)
+    if not picked:
+        low, high = wanted.strikes
+        kinds = "·".join(sorted(wanted.kinds))
+        raise StrategyInvalid(
+            NONE_IN_RANGE.format(
+                field=field,
+                expiry=expiry,
+                low=strike_text(low),
+                high=strike_text(high),
+                kinds=kinds,
+            )
+        )
+    if len(picked) > MAX_OPTIONS:
+        raise StrategyInvalid(
+            TOO_MANY_OPTIONS.format(field=field, count=len(picked), cap=MAX_OPTIONS)
+        )
+    both = sorted(c.symbol for c in picked if c.symbol in streams)
+    if both:
+        raise StrategyInvalid(IN_BOTH.format(field=field, symbols=", ".join(both)))
+    return picked
+
+
+def with_option_streams(streams: Streams, options: Iterable[str]) -> Streams:
+    """전략에 선언한 흐름 전부: 흐름의 종목과, 고른 옵션 종목마다 1분봉(`minute`) 하나."""
+    minute: frozenset[Stream] = frozenset({"minute"})
+    return {**streams, **dict.fromkeys(options, minute)}
 
 
 def feed_order(event: BarEvent) -> tuple[datetime, int, str]:
@@ -909,7 +940,7 @@ class BacktestService:
             check_strategy(request.code, request.params)
             or check_streams(request.streams)
             or check_settings(request.max_position, request.fee_per_fill)
-            or check_options(request.options, request.streams, request.period)
+            or check_options(request.options, request.period)
         )
         if problem is not None:
             raise StrategyInvalid(problem)
@@ -951,35 +982,15 @@ class BacktestService:
     async def _declared(self, user_id: UserId, request: BacktestRequest) -> Declared:
         """흐름의 선물과 옵션 종목 묶음에서 고른 옵션. "옵션" 기능은 NH를 부르기 전에 본다."""
         options, streams = request.options, request.streams
-        picked = [] if options is None else await self._pick(user_id, options, streams)
+        picked = (
+            []
+            if options is None
+            else await resolve_options(self._options, user_id, options, streams, DATA_OPTIONS)
+        )
         contracts = await futures(self._queries, streams)
-        minute: frozenset[Stream] = frozenset({"minute"})
-        declared = {**streams, **{c.symbol: minute for c in picked}}
-        return Declared(declared, [*contracts, *picked], frozenset(c.symbol for c in picked))
-
-    async def _pick(self, user_id: UserId, options: OptionSet, streams: Streams) -> list[Contract]:
-        """마스터에서 범위에 맞는 코스피200 월물 옵션. 없거나 많거나 흐름과 겹치면 막는다."""
-        self._options.require_options(user_id, OPTION_BACKTEST_OFF)
-        listed = await self._options.monthly(options.expiry)
-        if not listed:
-            raise StrategyInvalid(NOT_AN_EXPIRY.format(expiry=options.expiry.isoformat()))
-        picked = pick_options(listed, options)
-        if not picked:
-            low, high = options.strikes
-            raise StrategyInvalid(
-                NONE_IN_RANGE.format(
-                    expiry=options.expiry.isoformat(),
-                    low=_strike(low),
-                    high=_strike(high),
-                    kinds="·".join(sorted(options.kinds)),
-                )
-            )
-        if len(picked) > MAX_OPTIONS:
-            raise StrategyInvalid(TOO_MANY_OPTIONS.format(count=len(picked), cap=MAX_OPTIONS))
-        both = sorted(c.symbol for c in picked if c.symbol in streams)
-        if both:
-            raise StrategyInvalid(IN_BOTH.format(symbols=", ".join(both)))
-        return picked
+        symbols = [c.symbol for c in picked]
+        declared = with_option_streams(streams, symbols)
+        return Declared(declared, [*contracts, *picked], frozenset(symbols))
 
     async def _model(self, user_id: UserId, sha256: ModelHash | None) -> bytes | None:
         """이 사용자가 올린 모델 파일의 바이트. 없거나 남의 해시면 막는다(모르면 막는다)."""

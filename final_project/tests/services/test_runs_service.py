@@ -2,17 +2,22 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from datetime import date, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import httpx2
 import pytest
-from fakes import T0, NoRuns, World, auto_run_on
+from fakes import T0, NoRuns, World, auto_run_on, options_on
 
 from nh_mcp.domain import (
     JsonValue,
     Market,
+    OptionLimits,
+    OptionScope,
+    OptionSet,
     RiskLimits,
     StrategyScope,
     Streams,
@@ -21,10 +26,12 @@ from nh_mcp.domain import (
 )
 from nh_mcp.markets.domestic import DomesticMarket
 from nh_mcp.markets.domestic_master import DomesticMaster
+from nh_mcp.markets.options import DomesticOptions
 from nh_mcp.nh.client import Credentials
 from nh_mcp.realtime.feed import FeedGap, FeedResumed, Subscription
 from nh_mcp.services.backtest import run_key
 from nh_mcp.services.connection import ConnectionService
+from nh_mcp.services.options import OptionService
 from nh_mcp.services.queries import QueryService
 from nh_mcp.services.recording import RecordingService
 from nh_mcp.services.runs import (
@@ -36,8 +43,8 @@ from nh_mcp.services.runs import (
     LiveItem,
     parse_approval,
 )
-from nh_mcp.services.strategy import StrategyRequest, StrategyService
-from nh_mcp.store import confirm_tokens, limits, nh_keys, users
+from nh_mcp.services.strategy import StrategyRequest, StrategyService, StrategySources
+from nh_mcp.store import confirm_tokens, features, limits, nh_keys, users
 from nh_mcp.store.backtests import SUCCESS, NewRun, record
 from nh_mcp.store.ticks import Sub
 
@@ -46,21 +53,36 @@ CODE = "def on_event(event, ctx):\n    return None\n"
 PARAMS: dict[str, JsonValue] = {"window": 3, "band": "0.02"}
 SCOPE = StrategyScope(1, 2, 10, Decimal("300000"), T0 + timedelta(days=2), "liquidate", "auto")
 STREAMS: Streams = {SYMBOL: frozenset({"minute", "day"})}
+OPTION_MASTER = Path(__file__).resolve().parents[1] / "fixtures" / "master" / "kospi200_options.mst"
+DECEMBER = OptionSet(date(2026, 12, 10), (Decimal("750"), Decimal("755")), frozenset({"call"}))
+OPTION_SCOPE = replace(SCOPE, on_expiry="liquidate", options=OptionScope(True, Decimal("400000.5")))
+FUTURES = StrategyRequest(CODE, PARAMS, STREAMS, SCOPE)
+# 키를 지우라는 표시(changed에서).
+DROP = object()
 
 
-def issued_payload() -> str:
-    """실제 preview_strategy가 토큰에 담은 승인 내용."""
+def issued_payload(request: StrategyRequest = FUTURES) -> str:
+    """실제 preview_strategy가 토큰에 담은 승인 내용. 옵션 전략이 지나도록 "옵션"·"옵션 매도"와
+    옵션 한도도 켜 둔다."""
     world = World()
+    world.master.extra["fut_opt"] = OPTION_MASTER.read_text(encoding="utf-8")
     user = users.get_or_create(world.conn, "g-admin", "admin@example.com", T0)
-    limits.put(world.conn, user, "domestic", RiskLimits(Decimal("500000"), 3, 2), T0)
-    key = run_key(CODE, PARAMS, STREAMS, None, None)
+    option_limits = OptionLimits(Decimal("500000"), 10, 2)
+    limits.put(world.conn, user, "domestic", RiskLimits(Decimal("500000"), 3, 2, option_limits), T0)
+    key = run_key(CODE, PARAMS, request.streams, None, request.options)
     period = (date(2026, 11, 2), date(2026, 11, 30))
     record(world.conn, NewRun(user, key, CODE, "{}", period, None, None, 5, SUCCESS, None), T0)
     master = DomesticMaster(world.clock, transport=httpx2.MockTransport(world.master))
     domestic = DomesticMarket(world.pool, master, world.clock)
     auto_run_on(world.conn, user)
-    service = StrategyService(world.conn, world.clock, domestic, world.models, NoRuns())
-    preview = asyncio.run(service.preview(user, StrategyRequest(CODE, PARAMS, STREAMS, SCOPE)))
+    options_on(world.conn, user)
+    features.turn_on(world.conn, user, "option_sell", T0)
+    options = OptionService(
+        world.conn, world.clock, DomesticOptions(world.pool, master, world.clock)
+    )
+    sources = StrategySources(domestic, world.models, options)
+    service = StrategyService(world.conn, world.clock, sources, NoRuns())
+    preview = asyncio.run(service.preview(user, request))
     row = confirm_tokens.find(world.conn, preview.confirm_token)
     assert row is not None
     return row.payload
@@ -75,16 +97,36 @@ def test_reads_back_what_preview_strategy_issued() -> None:
         params=PARAMS,
         model_hash=None,
         scope=SCOPE,
+        options=None,
+    )
+
+
+def test_reads_back_an_option_approval_with_its_range_and_option_scope() -> None:
+    """승인은 고른 종목이 아니라 범위다. 옵션 항목(매도 허용, 하루 프리미엄)과 만료 정리도
+    읽는다."""
+    request = StrategyRequest(CODE, PARAMS, STREAMS, OPTION_SCOPE, None, DECEMBER)
+
+    approved = parse_approval(issued_payload(request))
+
+    assert approved == Approved(
+        streams=STREAMS,
+        code_hash=run_key(CODE, PARAMS, STREAMS, None, DECEMBER).code_hash,
+        params=PARAMS,
+        model_hash=None,
+        scope=OPTION_SCOPE,
+        options=DECEMBER,
     )
 
 
 def changed(edits: dict[str, object]) -> str:
     values: dict[str, Any] = json.loads(issued_payload())
     for key, value in edits.items():
-        if key.startswith("scope_"):
-            values["scope"][key.removeprefix("scope_")] = value
+        target = values["scope"] if key.startswith("scope_") else values
+        name = key.removeprefix("scope_")
+        if value is DROP:
+            del target[name]
         else:
-            values[key] = value
+            target[name] = value
     return json.dumps(values)
 
 
@@ -102,6 +144,20 @@ def changed(edits: dict[str, object]) -> str:
         {"scope_daily_loss": "-1"},
         {"scope_expires_at": "2026-12-03T10:00:00"},
         {"scope_mode": "yolo"},
+        {"options": DROP},
+        {"options": "750-755"},
+        {"options": {"expiry": "2026-12-10", "strikes": ["750", "755"], "kinds": ["straddle"]}},
+        {"options": {"expiry": "2026-12-10", "strikes": ["755", "750"], "kinds": ["call"]}},
+        {"options": {"expiry": "2026-12-10", "strikes": ["750.0", "755"], "kinds": ["call"]}},
+        {"options": {"expiry": "20261210", "strikes": ["750", "755"], "kinds": ["call"]}},
+        {"options": {"expiry": "2026-12-10", "strikes": ["750", "755"], "kinds": []}},
+        {"scope_on_expiry": DROP},
+        {"scope_on_expiry": "later"},
+        {"scope_options": DROP},
+        {"scope_options": {"sell": "true", "premium_daily": "1"}},
+        {"scope_options": {"sell": True, "premium_daily": "0"}},
+        {"scope_options": {"sell": True, "premium_daily": 1}},
+        {"scope_options": {"sell": True, "premium_daily": "1", "more": 1}},
     ],
 )
 def test_refuses_any_changed_shape(edits: dict[str, object]) -> None:

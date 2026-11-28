@@ -29,6 +29,7 @@ from nh_mcp.domain import (
 )
 from nh_mcp.ops.rate_limit import BACKTEST_BUCKET, RateLimiter
 from nh_mcp.services.backtest import (
+    DATA_OPTIONS,
     MAX_BARS,
     MAX_EVENTS,
     MAX_OPTIONS,
@@ -73,12 +74,14 @@ _NO_FLOATS = (
     'strategy.params에는 실수를 넣을 수 없습니다. 소수는 "0.02"처럼 문자열로 넣고 '
     "코드에서 숫자로 바꿔 쓰세요."
 )
-BAD_EXPIRY = "data.options.expiry는 YYYY-MM-DD(코스피200 월물 옵션 만기일)여야 합니다."
+# 옵션 종목 묶음 문구. field는 그 도구의 칸 이름이다(backtest_strategy의 data.options,
+# preview_strategy의 strategy.options).
+BAD_EXPIRY = "{field}.expiry는 YYYY-MM-DD(코스피200 월물 옵션 만기일)여야 합니다."
 BAD_STRIKES = (
-    'data.options.strikes는 ["아래 행사가", "위 행사가"]처럼 숫자만 쓴 문자열 둘이고, 아래가 '
+    '{field}.strikes는 ["아래 행사가", "위 행사가"]처럼 숫자만 쓴 문자열 둘이고, 아래가 '
     "위보다 클 수 없습니다. 두 끝도 범위에 듭니다."
 )
-BAD_KINDS = 'data.options.kinds는 "call"·"put" 가운데 하나 이상을 한 번씩 넣은 목록입니다.'
+BAD_KINDS = '{field}.kinds는 "call"·"put" 가운데 하나 이상을 한 번씩 넣은 목록입니다.'
 BAD_MODEL = (
     "strategy.model은 모델 파일 화면에 보이는 SHA-256(소문자 16진수 64자)이어야 합니다. "
     "모델을 쓰지 않으면 이 칸을 빼 주세요."
@@ -192,26 +195,29 @@ def parse_streams(raw: dict[str, list[str]]) -> Streams | str:
     return check_streams(streams) or streams
 
 
-def parse_options(raw: OptionRange) -> OptionSet | str:
-    """옵션 종목 묶음의 범위, 또는 잘못됐다고 알려 줄 문장. 종목을 고르는 일은 서비스가 한다."""
+def parse_options(raw: OptionRange, field: str) -> OptionSet | str:
+    """옵션 종목 묶음의 범위, 또는 잘못됐다고 알려 줄 문장. 종목을 고르는 일은 서비스가 한다.
+
+    field는 범위를 받은 칸 이름(문구에 쓴다)이다.
+    """
     expiry = _day(raw["expiry"])
     if expiry is None:
-        return BAD_EXPIRY
+        return BAD_EXPIRY.format(field=field)
     match [text.strip() for text in raw["strikes"]]:
         case [low_text, high_text] if AMOUNT.fullmatch(low_text) and AMOUNT.fullmatch(high_text):
             low, high = Decimal(low_text), Decimal(high_text)
         case _:
-            return BAD_STRIKES
+            return BAD_STRIKES.format(field=field)
     if low > high:
-        return BAD_STRIKES
+        return BAD_STRIKES.format(field=field)
     kinds: list[OptionKind] = []
     for name in raw["kinds"]:
         kind = OPTION_KIND_NAMES.get(name)
         if kind is None or kind in kinds:
-            return BAD_KINDS
+            return BAD_KINDS.format(field=field)
         kinds.append(kind)
     if not kinds:
-        return BAD_KINDS
+        return BAD_KINDS.format(field=field)
     return OptionSet(expiry, (low, high), frozenset(kinds))
 
 
@@ -257,7 +263,7 @@ def _request(
     if isinstance(streams, str):
         return streams
     given = data.get("options")
-    options = None if given is None else parse_options(given)
+    options = None if given is None else parse_options(given, DATA_OPTIONS)
     if isinstance(options, str):
         return options
     span = _period(data, today)

@@ -15,7 +15,7 @@ from nh_mcp.domain import (
     RiskLimits,
     UserId,
 )
-from nh_mcp.store import backtests, combos, db, limits, option_holdings, orders
+from nh_mcp.store import backtests, combos, db, limits, option_holdings, orders, strategy_runs
 from nh_mcp.store.orders import Origin
 
 NOW = db.stamp(datetime(2026, 12, 1, 1, 0, tzinfo=UTC))
@@ -517,3 +517,92 @@ def test_m5_database_without_option_holdings_gains_the_table(tmp_path: Path) -> 
     assert [h.symbol for h in option_holdings.load(conn, user, "domestic")] == ["B016C725"]
     assert conn.execute("SELECT email FROM users").fetchone() == ("a@x.com",)
     assert columns(conn, "option_holdings") == columns(db.connect(":memory:"), "option_holdings")
+
+
+# M7a까지의 strategy_runs 끝. 옵션 범위·고른 옵션 종목 칸(M7b)이 없다.
+RUNS_TAIL = "    last_event_at TEXT,\n    options TEXT,\n    option_symbols TEXT\n);"
+M7A_RUNS_TAIL = "    last_event_at TEXT\n);"
+# M7b 전에 켠 실행의 범위 JSON(on_expiry·options 칸도 없다).
+OLD_SCOPE = (
+    '{"daily_loss":"300000","daily_orders":10,"expires_at":"2026-12-03T01:00:00+00:00",'
+    '"max_position":1,"mode":"auto","on_loss":"hold","quantity":1}'
+)
+
+
+def make_m7a_db(path: Path) -> None:
+    """strategy_runs에 옵션 칸이 없는 DB. 서버 재시작으로 일시정지된 선물 실행 하나를 넣는다."""
+    assert RUNS_TAIL in db.STRATEGY_RUNS
+    conn = sqlite3.connect(path)
+    conn.executescript(db.SCHEMA.replace(RUNS_TAIL, M7A_RUNS_TAIL))
+    conn.execute(
+        "INSERT INTO users (id, google_sub, email, created_at) VALUES (1, 's', 'a@x.com', ?)",
+        (NOW,),
+    )
+    conn.execute(
+        "INSERT INTO strategy_runs (run_id, user_id, market, streams, code_hash, params, "
+        "model_hash, scope, state, reason, started_at, stopped_at) VALUES ('old-1', 1, "
+        "'domestic', '{\"A016C000\":[\"minute\"]}', 'c', '{}', NULL, ?, 'paused', "
+        "'server_restart', ?, ?)",
+        (OLD_SCOPE, NOW, LATER),
+    )
+    conn.commit()
+    assert "options" not in columns(conn, "strategy_runs")
+    conn.close()
+
+
+def test_m7a_strategy_runs_gain_option_columns_and_old_runs_still_read(tmp_path: Path) -> None:
+    """옛 실행은 지우지 않는다. 범위 없음·옵션 종목 없음으로 읽고, 종목은 흐름 종목뿐이다."""
+    path = tmp_path / "nh.db"
+    make_m7a_db(path)
+
+    conn = db.connect(path)
+
+    assert columns(conn, "strategy_runs")[-2:] == ["options", "option_symbols"]
+    assert columns(conn, "strategy_runs") == columns(db.connect(":memory:"), "strategy_runs")
+    row = strategy_runs.get(conn, UserId(1), "old-1")
+    assert row is not None
+    assert (row.state, row.reason) == ("paused", "server_restart")
+    assert (row.run.options, row.run.option_symbols) == (None, frozenset())
+    assert row.run.symbols == {"A016C000"}
+    assert (row.run.scope.on_expiry, row.run.scope.options) == ("hold", None)
+    conn.close()
+    again = db.connect(path)
+    assert again.execute("SELECT COUNT(*) FROM strategy_runs").fetchone() == (1,)
+
+
+# M7a까지의 combos 끝. 자동 묶음을 낸 실행 칸(M7b)이 없다.
+COMBOS_TAIL = "    lease_until TEXT,\n    run_id TEXT\n);"
+M7A_COMBOS_TAIL = "    lease_until TEXT\n);"
+
+
+def test_m7a_combos_gain_the_run_column_and_old_combos_still_read(tmp_path: Path) -> None:
+    """사람이 place_combo로 낸 옛 묶음은 지우지 않는다. 실행 없음(None)으로 읽고 이어 쥘 수 있다."""
+    assert COMBOS_TAIL in db.COMBOS
+    path = tmp_path / "nh.db"
+    old = sqlite3.connect(path)
+    old.executescript(db.SCHEMA.replace(COMBOS_TAIL, M7A_COMBOS_TAIL))
+    old.execute(
+        "INSERT INTO users (id, google_sub, email, created_at) VALUES (1, 's', 'a@x.com', ?)",
+        (NOW,),
+    )
+    old.execute(
+        "INSERT INTO combos (id, user_id, market, request, plan, created_at, lease_until) "
+        "VALUES ('old-c', 1, 'domestic', '{}', '{}', ?, NULL)",
+        (NOW,),
+    )
+    old.commit()
+    assert "run_id" not in columns(old, "combos")
+    old.close()
+
+    conn = db.connect(path)
+
+    assert columns(conn, "combos") == columns(db.connect(":memory:"), "combos")
+    user = UserId(1)
+    found = combos.get(conn, user, "old-c")
+    assert found is not None
+    assert (found.combo.run_id, found.lease_until) == (None, None)
+    at = datetime(2026, 12, 1, 1, 5, tzinfo=UTC)
+    assert combos.claim(conn, user, "old-c", at, at + timedelta(seconds=90)) is True
+    combos.insert(conn, combos.Combo("new-c", user, "domestic", "{}", "{}", at, "run-1"))
+    added = combos.get(conn, user, "new-c")
+    assert added is not None and added.combo.run_id == "run-1"

@@ -9,26 +9,37 @@
 - 출력(자동 모드): 종목마다 이 실행의 걸린 주문을 먼저 취소하고 끝난 것(취소·체결)을 주문 내역으로
   확인한 뒤, 목표와 NH 포지션(새로 읽음)의 차이만큼을 한 번에 1회 수량까지 `place_auto`로 낸다. 남은
   차이는 다음 이벤트에서 이어 낸다. 주문 가능 시간 밖이면 목표를 두고 다음 개장에 낸다.
+- 옵션 전략은 한 출력의 사는 주문을 먼저 내고, 그 출력의 파는 주문은 사는 주문이 다 끝난 뒤(체결
+  또는 취소 확인) 낸다(`_Batch`). 스프레드를 정리할 때 판 다리를 먼저 되사야 보호를 푸는 청산에
+  막히지 않는다. 선물 전략은 종목 순서대로 바로 낸다(M4b).
+- combo 표시가 같은 두 목표(M7b)는 그 출력의 다른 목표보다 먼저 묶음 하나로 `place_run`에 낸다.
+  한쪽만 체결되면(`partial`) 그 묶음에서 체결된 수량을 정리 주문으로 되돌리고 `combo_partial`로
+  멈춘다. 결과를 모르면(`unknown`, `lease_lost`) 아무것도 다시 보내지 않고 `unknown_order`로 멈춘다.
 - 제안 모드는 목표를 종목마다 가장 최근 것 하나로 기록만 한다.
 - 멈춤(`Stop`): 상태를 먼저 `stopped(사유)`로 바꾸고, 걸린 주문 취소(최선), 세션 닫기, 구독 해제.
-  늘리는 주문은 새로 내지 않는다. 손실 한도·정리면 정리 주문(시장가, 0까지)을 낸 뒤 멈춘다.
+  늘리는 주문은 새로 내지 않는다. 손실 한도 정리(`on_loss`)나 만료 정리(`on_expiry`)면 정리
+  주문(시장가, 0까지, 판 종목을 되사는 것부터)을 낸 뒤 멈춘다. 장 밖이면 다음 개장을 기다린다.
 - 예상 못 한 예외는 그 실행만 `sandbox_failed`로 멈춘다. 다른 실행에는 닿지 않는다.
 """
 
 import asyncio
 import logging
 import sqlite3
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Protocol
 
 from nh_mcp.domain import (
+    COMBO_LEGS,
+    OPTION_KINDS,
     BarEvent,
     BookEvent,
+    ComboRequest,
     FillEvent,
     JsonValue,
+    Leg,
     MarketEvent,
     OrderRequest,
     Output,
@@ -36,6 +47,7 @@ from nh_mcp.domain import (
     RunSnapshot,
     SessionFailed,
     SessionJob,
+    Side,
     StrategyEvent,
     Target,
     TickEvent,
@@ -43,7 +55,7 @@ from nh_mcp.domain import (
 )
 from nh_mcp.runner import machine
 from nh_mcp.runner.bars import BarPlan, BarPoller, Bars, KeyGone, Stale
-from nh_mcp.runner.book import Resting, RunBook, track
+from nh_mcp.runner.book import Resting, RunBook, RunPremium, track
 from nh_mcp.runner.timing import (
     FILL_POLL,
     MISSING_LIMIT,
@@ -58,6 +70,7 @@ from nh_mcp.runner.timing import (
     today,
 )
 from nh_mcp.sandbox.client import SandboxBusy, SandboxDown, SessionGone, SessionHandle
+from nh_mcp.services.combos import ComboResult, ComboService
 from nh_mcp.services.orders import (
     InvalidCancel,
     LimitsNotSet,
@@ -74,6 +87,7 @@ from nh_mcp.services.runs import (
     FeedBack,
     FeedEnded,
     FeedLost,
+    Liquidation,
     LiveFeed,
     LiveFeeds,
     RunMarket,
@@ -112,6 +126,7 @@ class Deps:
     market: RunMarket
     feeds: LiveFeeds
     orders: OrderService
+    combos: ComboService
     sessions: Sessions
 
 
@@ -130,6 +145,17 @@ class Halt:
 
 
 type Item = TickEvent | BookEvent | FeedLost | FeedBack | FeedEnded | Bars | Stale | KeyGone | Halt
+
+
+@dataclass
+class _Batch:
+    """한 출력(또는 `_continue` 한 번)에서 낼 것. 옵션 전략의 파는 주문은 sells에 두었다가
+    `_release`가 낸다. bought는 사는 주문을 낸 종목과 계좌를 몰라 방향을 아직 모르는 종목이다(사는
+    쪽으로 친다).
+    """
+
+    bought: set[str] = field(default_factory=set[str])
+    sells: list[OrderRequest] = field(default_factory=list[OrderRequest])
 
 
 def _failure(failed: SessionFailed) -> Stop:
@@ -177,9 +203,48 @@ def _net(positions: list[Position], symbol: str) -> int:
     )
 
 
+def _within(held: int, part: int) -> int:
+    """part(부호 있는 수량) 중 지금 순포지션 held에 아직 남은 몫. 방향이 다르면 0."""
+    if held * part <= 0:
+        return 0
+    return min(abs(held), abs(part)) * (1 if part > 0 else -1)
+
+
+def _pairs(output: Mapping[str, Target]) -> dict[str, list[str]]:
+    """combo 표시 → 그 표시를 단 종목들(종목코드 순)."""
+    pairs: dict[str, list[str]] = {}
+    for symbol, target in sorted(output.items()):
+        if target.combo is not None:
+            pairs.setdefault(target.combo, []).append(symbol)
+    return pairs
+
+
+def _combo_request(
+    targets: Sequence[tuple[str, Target]], held: Mapping[str, int]
+) -> ComboRequest | None:
+    """두 목표의 묶음 요청. 다리는 목표 - NH 보유이고 허용 폭은 0이다(`place_run`).
+
+    두 다리의 크기가 같고, 둘 다 포지션을 늘리고(0에서 열거나 같은 쪽으로 더함), 둘 다 지정가여야
+    한다(백테스트 묶음과 같은 모양). 아니면 None. 구조는 `place_run`의 묶음 판정이 본다.
+    """
+    legs: list[Leg] = []
+    sizes: set[int] = set()
+    for symbol, target in targets:
+        position = held[symbol]
+        delta = target.position - position
+        if delta == 0 or position * delta < 0 or target.price is None:
+            return None
+        legs.append(Leg(symbol, "buy" if delta > 0 else "sell", target.price))
+        sizes.add(abs(delta))
+    if len(legs) != COMBO_LEGS or len(sizes) != 1:
+        return None
+    return ComboRequest("domestic", (legs[0], legs[1]), sizes.pop(), Decimal(0))
+
+
 @dataclass(frozen=True)
 class Started:
-    """켜기가 끝난 실행: 세션, 종목 조건, 실시간 구독, 종목마다 이미 넣은 마지막 1분봉 시작 시각."""
+    """켜기가 끝난 실행: 세션, 종목 조건, 실시간 구독, 종목마다(옵션 종목 포함) 이미 넣은 마지막
+    1분봉 시작 시각."""
 
     run: StrategyRun
     handle: SessionHandle
@@ -209,11 +274,19 @@ class RunTask:
         self._halted = asyncio.Event()
         self._finished = False
         multipliers = {s: info.terms.multiplier for s, info in infos.items()}
-        self._book = RunBook(multipliers, today(self._timer.now()))
+        day = today(self._timer.now())
+        self._book = RunBook(multipliers, day)
+        options = {s: m for s, m in multipliers.items() if infos[s].contract.kind in OPTION_KINDS}
+        self._premium = RunPremium(options, day)
         self._fills: list[FillEvent] = []
         self._resting: list[Resting] = []
         self._desired: dict[str, Target] = {}
         self._waiting: dict[str, datetime] = {}
+        # 옵션 전략은 사는 주문을 먼저 낸다. 그래서 미룬 파는 종목 → 먼저 끝나야 할 그 출력의
+        # 사는 종목.
+        self._buys_first = run.options is not None
+        self._sell_after: dict[str, frozenset[str]] = {}
+        self._liquidating: Liquidation | None = None
         self._gaps: dict[tuple[str, str], datetime] = {}
         self._held_days: list[BarEvent] = []
         self._logged: dict[str, Target] = {}
@@ -231,8 +304,11 @@ class RunTask:
     def start(self) -> None:
         minutes = sorted(s for s, names in self.run.streams.items() if "minute" in names)
         days = sorted(s for s, names in self.run.streams.items() if "day" in names)
-        if minutes or days:
-            plan = BarPlan(self.run.user_id, self._infos, minutes, days, self._last_minutes)
+        options = sorted(self.run.option_symbols)
+        if minutes or days or options:
+            plan = BarPlan(
+                self.run.user_id, self._infos, minutes, days, options, self._last_minutes
+            )
             poller = BarPoller(self._deps.market, self._timer, plan, self._inbox.put)
             self._producers.append(asyncio.create_task(poller.run()))
         if self._live is not None:
@@ -254,8 +330,8 @@ class RunTask:
 
     def standing(self) -> Standing:
         """지금 장부(읽기만). 손익은 날이 바뀐 뒤 첫 이벤트 전까지는 어제 것이다."""
-        positions = {symbol: self._book.position(symbol) for symbol in sorted(self.run.streams)}
-        return Standing(positions, self._book.pnl())
+        positions = {symbol: self._book.position(symbol) for symbol in sorted(self.run.symbols)}
+        return Standing(positions, self._book.pnl(), self._liquidating)
 
     async def cancel(self) -> None:
         """서버가 내려간다. 상태는 바꾸지 않는다(다시 뜰 때 일시정지로 바뀐다)."""
@@ -384,6 +460,8 @@ class RunTask:
             return
         now = self._timer.now()
         if now >= self.run.scope.expires_at:
+            if self.run.scope.on_expiry == "liquidate":
+                await self._liquidate("expired")
             raise Stop("expired")
         for (symbol, stream), since in self._gaps.items():
             session = self._infos[symbol].session
@@ -439,28 +517,53 @@ class RunTask:
             for symbol, target in sorted(changed.items()):
                 self._log("suggestion", _targets({symbol: target}), symbol)
             return
+        for label, symbols in sorted(_pairs(output).items()):
+            await self._combo(label, [(symbol, output[symbol]) for symbol in symbols])
+        batch = _Batch()
         for symbol, target in sorted(output.items()):
+            if target.combo is not None:
+                continue
             self._desired[symbol] = target
             self._waiting.pop(symbol, None)
-            await self._drive(symbol)
+            self._sell_after.pop(symbol, None)
+            await self._drive(symbol, batch)
+        await self._release(batch)
 
     async def _continue(self) -> None:
-        """걸린 주문 없이 목표에 못 미친 종목을 이어 낸다(1회 수량에 잘렸거나 개장을 기다렸다)."""
+        """걸린 주문 없이 목표에 못 미친 종목을 이어 낸다(1회 수량에 잘렸거나, 개장을 기다렸거나,
+        옵션 전략에서 그 출력의 사는 주문이 끝나기를 기다린 파는 종목)."""
+        batch = _Batch()
         for symbol in sorted(self._desired):
-            if symbol in self._waiting or self._resting_on(symbol):
+            if symbol in self._waiting or self._resting_on(symbol) or self._held_back(symbol):
                 continue
             if self._desired[symbol].position == self._book.position(symbol):
                 self._desired.pop(symbol, None)
                 continue
-            await self._drive(symbol)
+            await self._drive(symbol, batch)
+        await self._release(batch)
 
     # ---- 주문 ---------------------------------------------------------------
 
     def _resting_on(self, symbol: str) -> list[Resting]:
         return [r for r in self._resting if r.symbol == symbol]
 
-    async def _drive(self, symbol: str) -> None:
-        """그 종목의 걸린 주문을 끝내고, 목표와 NH 포지션의 차이만큼(1회 수량까지) 낸다."""
+    def _settled(self, symbol: str) -> bool:
+        """그 종목에 이 실행의 걸린 주문도, 다시 낼 시각도 없다."""
+        return symbol not in self._waiting and not self._resting_on(symbol)
+
+    def _held_back(self, symbol: str) -> bool:
+        """미룬 파는 종목인데 그 출력의 사는 종목이 아직 끝나지 않았는가. 다 끝났으면 풀어 준다."""
+        first = self._sell_after.get(symbol)
+        if first is None:
+            return False
+        if not all(self._settled(s) for s in first):
+            return True
+        del self._sell_after[symbol]
+        return False
+
+    async def _drive(self, symbol: str, batch: _Batch) -> None:
+        """그 종목의 걸린 주문을 끝내고, 목표와 NH 포지션의 차이만큼(1회 수량까지) 낸다. 옵션
+        전략의 파는 주문은 batch에 두고 `_release`가 낸다."""
         target = self._desired.get(symbol)
         if target is None:
             return
@@ -469,6 +572,7 @@ class RunTask:
         if held is None:
             # 계좌를 모른다. 목표는 두고 조금 뒤(또는 다음 이벤트에) 다시 본다.
             self._waiting[symbol] = self._timer.now() + RETRY_SOON
+            batch.bought.add(symbol)
             return
         delta = target.position - held
         if delta == 0:
@@ -482,27 +586,59 @@ class RunTask:
             min(abs(delta), self.run.scope.quantity),
             target.price,
         )
+        if self._buys_first and order.side == "sell":
+            batch.sells.append(order)
+            return
+        if order.side == "buy":
+            batch.bought.add(symbol)
         await self._place(order)
+
+    async def _release(self, batch: _Batch) -> None:
+        """그 출력의 사는 종목이 다 끝났으면 파는 주문을 낸다. 아니면 미루고, 다 끝난 뒤
+        `_continue`가 그 종목을 다시 셈해 낸다(새 출력이 그 종목을 다시 정하면 그 출력을 따른다)."""
+        first = frozenset(s for s in batch.bought if not self._settled(s))
+        for order in batch.sells:
+            if first:
+                self._sell_after[order.symbol] = first
+            else:
+                await self._place(order)
 
     async def _held(self, symbol: str) -> int | None:
         """NH에서 새로 읽은 그 종목의 순포지션. 계좌를 다 읽지 못하면 None."""
+        nets = await self._nets([symbol])
+        return None if nets is None else nets[symbol]
+
+    async def _nets(self, symbols: Sequence[str]) -> dict[str, int] | None:
+        """NH에서 한 번 새로 읽은 종목마다의 순포지션. 계좌를 다 읽지 못하면 None."""
         try:
             account = await self._deps.market.account(self.run.user_id)
         except KeyMissing:
             raise Stop("key_removed") from None
         except (Unavailable, BrokerRejected):
             return None
-        return _net(account.positions, symbol) if account.complete else None
+        if not account.complete:
+            return None
+        return {symbol: _net(account.positions, symbol) for symbol in symbols}
 
-    def _snapshot(self, symbol: str) -> RunSnapshot:
+    async def _snapshot(self, symbol: str) -> RunSnapshot:
         return RunSnapshot(
             run_id=self.run.run_id,
             scope=self.run.scope,
-            symbols=frozenset(self.run.streams),
+            symbols=self.run.symbols,
             resting_qty=sum(r.signed_rest for r in self._resting_on(symbol)),
             orders_today=self._orders_today(),
             strategy_pnl=self._book.pnl(),
+            premium_today=await self._premium_today(),
         )
+
+    async def _premium_today(self) -> Decimal | None:
+        """이 실행의 오늘 옵션 매수 프리미엄. 걸린 시장가 매수는 사용자 규칙과 같은 상한가로
+        센다."""
+        limits = {
+            symbol: await self._deps.orders.upper_limit(self.run.user_id, symbol)
+            for symbol in self._premium.market_buys(self._resting)
+        }
+        return self._premium.today(today(self._timer.now()), self._resting, limits)
 
     def _orders_today(self) -> int:
         day = today(self._timer.now())
@@ -521,10 +657,9 @@ class RunTask:
             "qty": order.quantity,
             "price": _price(order.price),
         }
+        run = await self._snapshot(symbol)
         try:
-            stored = await self._deps.orders.place_auto(
-                self.run.user_id, self._snapshot(symbol), order
-            )
+            stored = await self._deps.orders.place_auto(self.run.user_id, run, order)
         except MarketClosed:
             opens = next_open(self._timer.now(), self._infos[symbol].session)
             self._waiting[symbol] = opens + OPEN_DELAY
@@ -568,12 +703,104 @@ class RunTask:
                 side=order.side,
                 quantity=order.quantity,
                 placed_at=self._timer.now(),
+                price=order.price,
             )
         )
         self._next_poll = min(self._next_poll, self._timer.now() + FILL_POLL)
         self._log("order", detail | {"outcome": "accepted", "order_id": stored.id}, symbol)
         self._check_exhausted(closing)
         return True
+
+    async def _combo(self, label: str, targets: list[tuple[str, Target]]) -> None:
+        """combo 표시가 같은 두 목표를 묶음 하나로 낸다(`place_run`). 결과는 설계 6절 표대로다.
+
+        두 종목의 걸린 주문을 먼저 끝내고 NH 포지션을 새로 읽는다. 두 목표가 모두 지금 포지션과
+        같으면 할 일이 없다. 다리 모양이 묶음이 아니면 두 목표를 버리고 `combo_rejected`를 남긴다.
+        보내기 전에 막히거나 아무 다리도 체결되지 않으면 두 목표를 버리고 남긴 뒤 계속한다. 묶음
+        목표는 `_continue`가 이어 내지 않는다.
+        """
+        symbols = [symbol for symbol, _ in targets]
+        for symbol in symbols:
+            self._desired.pop(symbol, None)
+            self._waiting.pop(symbol, None)
+            self._sell_after.pop(symbol, None)
+            await self._settle(symbol, cancel=True)
+        detail: dict[str, JsonValue] = {"combo": label, "symbols": list[JsonValue](symbols)}
+        held = await self._nets(symbols)
+        if held is None:
+            self._log("warning", detail | {"outcome": "unavailable"})
+            return
+        if all(target.position == held[symbol] for symbol, target in targets):
+            return
+        request = _combo_request(targets, held)
+        if request is None:
+            self._log("warning", detail | {"outcome": "combo_rejected"})
+            return
+        # 두 종목 모두 걸린 주문이 없다(바로 위에서 끝냈고, 다리는 FAK라 걸려 남지 않는다).
+        run = await self._snapshot(symbols[0])
+        try:
+            result = await self._deps.combos.place_run(self.run.user_id, run, request)
+        except KeyMissing:
+            raise Stop("key_removed") from None
+        except UnknownState:
+            raise Stop("unknown_order", f"묶음 {label}의 결과를 알 수 없습니다.") from None
+        except RiskBlocked as exc:
+            self._log("warning", detail | {"outcome": "blocked", "rule": exc.rule})
+            return
+        except (Unavailable, UnknownSymbol, LimitsNotSet, OrdersDisabled) as exc:
+            blocked: dict[str, JsonValue] = {"outcome": "blocked", "error": type(exc).__name__}
+            self._log("warning", detail | blocked)
+            return
+        await self._combo_result(label, result, detail)
+
+    async def _combo_result(
+        self, label: str, result: ComboResult, detail: dict[str, JsonValue]
+    ) -> None:
+        """체결된 다리를 장부·프리미엄·전략에 넣고, 한쪽만 체결이면 되돌리고 멈춘다.
+
+        결과를 모르면(`unknown`, 또는 다른 실행이 묶음을 쥔 `lease_lost`) 되돌리기도 보내지 않고
+        멈춘다(불변식 5). 되돌리기는 다리별 체결 수량을 아는 `partial`에서만 한다.
+        """
+        stop = result.stop
+        legs: list[JsonValue] = [
+            {
+                "symbol": leg.symbol,
+                "side": leg.side,
+                "filled": leg.filled,
+                "price": _price(leg.avg_price),
+            }
+            for leg in result.legs
+        ]
+        sent = result.status != "previewed"
+        outcome: dict[str, JsonValue] = {
+            "combo_id": result.combo_id,
+            "outcome": result.status if sent else "blocked",
+            "stop": None if stop is None else stop.reason,
+            "rule": None if stop is None else stop.rule,
+            "legs": legs,
+        }
+        self._log("order" if sent else "warning", detail | outcome)
+        for leg in result.legs:
+            if leg.filled and leg.avg_price is not None:
+                self._record_fill(leg.symbol, leg.side, leg.filled, leg.avg_price)
+        if result.status == "unknown" or (stop is not None and stop.reason == "lease_lost"):
+            raise Stop(
+                "unknown_order",
+                f"묶음 {label}의 결과를 알 수 없어 아무것도 다시 보내지 않습니다.",
+            )
+        if result.status == "partial":
+            self._liquidating = "combo_partial"
+            await self._unwind(
+                {
+                    leg.symbol: leg.filled if leg.side == "buy" else -leg.filled
+                    for leg in result.legs
+                    if leg.filled
+                }
+            )
+            raise Stop(
+                "combo_partial", f"묶음 {label}이 한쪽만 체결되어 체결된 수량을 되돌렸습니다."
+            )
+        self._check_exhausted(False)
 
     def _check_exhausted(self, closing: bool) -> None:
         """하루 주문 횟수를 다 썼으면 멈춘다(정리 주문은 승인 범위 규칙이 따로 받아 준다)."""
@@ -628,11 +855,17 @@ class RunTask:
             return
         found = track(self._resting, rows, now, MISSING_LIMIT, same_order_no)
         for fill in found.fills:
-            for qty in self._book.fill(fill.symbol, fill.side, fill.qty, fill.price):
-                self._fills.append(FillEvent(fill.symbol, now, fill.side, qty, fill.price))
+            self._record_fill(fill.symbol, fill.side, fill.qty, fill.price)
         self._resting = [r for r in self._resting if r.order_id not in found.done]
         if found.problem is not None:
             raise Stop("unknown_order", found.problem)
+
+    def _record_fill(self, symbol: str, side: Side, qty: int, price: Decimal) -> None:
+        """새 체결을 프리미엄과 장부에 적고, 0에서 나눈 조각마다 전략에 넣을 체결로 쌓는다."""
+        now = self._timer.now()
+        self._premium.fill(today(now), symbol, side, qty, price)
+        for piece in self._book.fill(symbol, side, qty, price):
+            self._fills.append(FillEvent(symbol, now, side, piece, price))
 
     async def _check_loss(self) -> None:
         pnl = self._book.pnl()
@@ -641,31 +874,59 @@ class RunTask:
             return
         self._log("warning", {"outcome": "daily_loss", "pnl": format(pnl, "f")})
         if self.run.scope.on_loss == "liquidate":
-            await self._liquidate()
+            await self._liquidate("daily_loss")
         raise Stop(
             "daily_loss", f"이 전략의 오늘 손익 {format(pnl, 'f')}원이 손실 한도에 닿았습니다."
         )
 
-    async def _liquidate(self) -> None:
-        """종목마다 걸린 주문을 끝내고 NH 포지션을 시장가로 0까지 정리한다. 장 밖이면 개장을 기다림.
+    async def _liquidate(self, reason: Liquidation) -> None:
+        """새 진입을 멈추고, 걸린 주문을 모두 끝내고, NH 포지션을 종목마다 시장가로 0까지 정리한다.
+        장 밖이면 개장을 기다린다. 끝나면 부른 쪽이 reason으로 멈춘다.
 
-        정리 주문은 줄이는 주문이라 승인 범위 규칙이 하루 횟수·1회 수량과 상관없이 받는다.
+        판 종목(이 실행의 장부로 숏)을 되사는 것부터 한다. 스프레드의 산 다리를 먼저 팔면 "옵션
+        매도"가 꺼진 사용자는 보호를 푸는 청산에 막힌다. 정리 주문은 줄이는 주문이라 승인 범위
+        규칙이 만료·하루 횟수·1회 수량과 상관없이 받는다. 제안 모드는 주문하지 않으므로(그 종목의
+        포지션은 사용자가 직접 낸 것) 정리하지 않는다.
         """
+        if self.run.scope.mode == "suggest":
+            return
+        self._liquidating = reason
         self._desired.clear()
-        for symbol in sorted(self.run.streams):
+        self._sell_after.clear()
+        symbols = sorted(self.run.symbols)
+        for symbol in symbols:
             await self._settle(symbol, cancel=True)
-            if not await self._close_out(symbol):
-                self._log("warning", {"outcome": "not_liquidated"}, symbol)
+        await self._unwind(dict.fromkeys(symbols))
 
-    async def _close_out(self, symbol: str) -> bool:
-        """그 종목을 0으로. 이미 0이거나 정리 주문이 접수되면 True."""
+    async def _unwind(self, parts: Mapping[str, int | None]) -> None:
+        """종목마다 NH 포지션에서 part(부호 있는 수량, None이면 전부)만큼을 시장가로 정리한다.
+
+        판 종목(이 실행의 장부로 숏)을 되사는 것부터 한다. 옵션 전략에서 판 종목을 되사지 못하면
+        산 종목은 두어 그 매도를 덮게 한다. 팔면 "옵션 매도"를 켠 사용자에게 보호 없는 매도가
+        남는다. 손실 한도·만료 정리(전부)와 자동 묶음 되돌리기(체결된 수량)가 같이 쓴다.
+        """
+        uncovered = False
+        for symbol in sorted(parts, key=lambda s: self._book.position(s) >= 0):
+            if uncovered and self._book.position(symbol) > 0:
+                self._log("warning", {"outcome": "kept_to_cover"}, symbol)
+                continue
+            if not await self._close_out(symbol, parts[symbol]):
+                self._log("warning", {"outcome": "not_liquidated"}, symbol)
+                uncovered = uncovered or (
+                    self.run.options is not None and self._book.position(symbol) < 0
+                )
+
+    async def _close_out(self, symbol: str, part: int | None) -> bool:
+        """그 종목의 NH 포지션에서 part만큼(None이면 0까지) 줄인다. 줄일 것이 없거나 정리 주문이
+        접수되면 True. part 중 이미 포지션에 없는 몫(방향이 다르거나 더 작음)은 내지 않는다."""
         for _ in range(LIQUIDATE_TRIES):
             held = await self._held(symbol)
-            if held == 0:
-                return True
             if held is not None:
-                side = "sell" if held > 0 else "buy"
-                order = OrderRequest("domestic", symbol, side, "market", abs(held), None)
+                close = held if part is None else _within(held, part)
+                if close == 0:
+                    return True
+                side = "sell" if close > 0 else "buy"
+                order = OrderRequest("domestic", symbol, side, "market", abs(close), None)
                 if await self._place(order, closing=True):
                     await self._settle(symbol, cancel=False)
                     return True
@@ -699,8 +960,10 @@ class RunTask:
             log.warning("전략 %s은 이미 멈췄습니다.", run_id)
         for task in self._producers:
             task.cancel()
-        # 손실 한도에서 정리했으면 정리 주문은 두고, 그 밖에는 걸린 주문을 모두 취소해 본다.
-        if reason != "daily_loss" or self.run.scope.on_loss == "hold":
+        # 손실 한도·만료로 모든 종목을 정리했으면 정리 주문은 두고, 그 밖에는 걸린 주문을 모두
+        # 취소해 본다. 묶음 되돌리기(combo_partial)는 묶음 종목만 정리했으므로 다른 종목의 걸린
+        # 주문을 취소한다.
+        if reason != self._liquidating or reason == "combo_partial":
             await self._cancel_all()
         try:
             await self._deps.sessions.close(self._handle)
@@ -710,7 +973,13 @@ class RunTask:
         try:
             if self._live is not None:
                 await self._deps.feeds.close(self._live)
-            self._log("stop", {"reason": reason, "detail": detail})
+            left: dict[str, JsonValue] = {
+                s: self._book.position(s)
+                for s in sorted(self.run.symbols)
+                if self._book.position(s)
+            }
+            # 멈춘 뒤 남은 포지션(이 실행이 체결로 센 것, 롱 +). 상태 도구가 stop 기록으로 보인다.
+            self._log("stop", {"reason": reason, "detail": detail, "positions": left})
         except Exception as exc:
             log.warning("전략 %s 정리 중 오류(%s).", run_id, type(exc).__name__)
 

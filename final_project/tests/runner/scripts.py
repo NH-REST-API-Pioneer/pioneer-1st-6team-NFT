@@ -1,14 +1,45 @@
-"""실행기 테스트가 같이 쓰는 대본: 봉마다 목표를 내는 전략, 봉 올리기, 켜고 돌리기."""
+"""실행기 테스트가 같이 쓰는 대본: 봉마다 목표를 내는 전략, 봉 올리기, 켜고 돌리기, 옵션 전략."""
 
 from collections.abc import Mapping
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
 
-from nh_mcp.domain import BarEvent, Output, StrategyEvent, StrategyScope, Streams, Target
+from fakes import options_on
+
+from nh_mcp.domain import (
+    BarEvent,
+    OptionScope,
+    OptionSet,
+    Output,
+    StrategyEvent,
+    StrategyScope,
+    Streams,
+    Target,
+)
 
 from .rig import CODE, SYMBOL, T0, Rig, Strategy, approval, flat_bar, scope
 
 MINUTE: Streams = {SYMBOL: frozenset({"minute"})}
 TICK: Streams = {SYMBOL: frozenset({"tick"})}
+
+OPTION_MASTER = Path(__file__).resolve().parents[1] / "fixtures" / "master" / "kospi200_options.mst"
+EXPIRY = date(2026, 12, 10)
+CALLS = ["B016C750", "B016C752", "B016C755"]
+LOW_CALLS = OptionSet(EXPIRY, (Decimal("750"), Decimal("755")), frozenset({"call"}))
+
+
+def option_rig(tmp_path: Path) -> Rig:
+    """마스터에 2026-12물 옵션이 있고 "옵션"을 켠 사용자."""
+    rig = Rig(tmp_path)
+    rig.master.extra["fut_opt"] = OPTION_MASTER.read_text(encoding="utf-8")
+    options_on(rig.conn, rig.user)
+    return rig
+
+
+def option_approval(options: OptionSet = LOW_CALLS, streams: Streams = MINUTE) -> str:
+    run_scope = scope(on_expiry="liquidate", options=OptionScope(False, Decimal("500000")))
+    return approval(streams, run_scope, options=options)
 
 
 def by_minute(targets: Mapping[int, Target], start: datetime = T0) -> Strategy:

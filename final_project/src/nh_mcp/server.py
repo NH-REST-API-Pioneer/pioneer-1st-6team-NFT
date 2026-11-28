@@ -55,7 +55,7 @@ from nh_mcp.services.orders import OrderService
 from nh_mcp.services.queries import QueryService
 from nh_mcp.services.recording import RecordingService
 from nh_mcp.services.runs import LiveFeeds, RunMarket
-from nh_mcp.services.strategy import StrategyService
+from nh_mcp.services.strategy import StrategyService, StrategySources
 from nh_mcp.services.symbols import SymbolService
 from nh_mcp.store import db, features
 from nh_mcp.tools.account import OrderSources, register_account_tools
@@ -151,36 +151,50 @@ def attach(mcp: FastMCP, wiring: Wiring) -> Parts:
     queries = QueryService(domestic)
     # get_account가 계좌를 받을 때마다 옵션 보유 기록을 맞춘다. 주문 점검은 OrderService가 맞춘다.
     holdings = HoldingService(wiring.conn, domestic)
-    link = Link(pool_login(pool), wiring.clock, wiring.stream)
-    recorder = Recorder(wiring.conn, wiring.settings.ticks_db_path, link)
+    recorder = Recorder(
+        wiring.conn,
+        wiring.settings.ticks_db_path,
+        Link(pool_login(pool), wiring.clock, wiring.stream),
+    )
     recording = RecordingService(wiring.conn, recorder, queries, models, models_url)
     # 틱 표는 하루에 한 번 받아 백테스트와 주문이 나눠 쓴다.
     products = DomesticProducts(pool, wiring.clock)
     sandbox = SandboxClient(
         wiring.settings.sandbox_url, wiring.settings.sandbox_token, transport=wiring.sandbox
     )
+    # "옵션"·"옵션 매도" 스위치와 월물 옵션 목록. 백테스트, 실행 승인, 실행기가 같은 것을 쓴다.
+    options = OptionService(wiring.conn, wiring.clock, DomesticOptions(pool, master, wiring.clock))
     orders: OrderService | None = None
+    combos: ComboService | None = None
     runner: Runner | None = None
     strategies: StrategyService | None = None
     if wiring.settings.orders_enabled:
         orders = OrderService(wiring.conn, wiring.clock, domestic, products, orders_enabled=True)
-        deps = Deps(
-            wiring.conn,
-            WallTimer(wiring.clock),
-            RunMarket(queries, domestic, products),
-            LiveFeeds(recorder),
-            orders,
-            sandbox,
+        # 묶음 도구(place_combo)와 실행기의 자동 묶음(place_run)이 같은 묶음 서비스를 쓴다. 다리는
+        # 둘 다 OrderService.place_leg로만 나간다(불변식 2).
+        combos = ComboService(
+            wiring.conn, wiring.clock, ComboDeps(domestic, products, orders), wall_sleep, True
         )
-        runner = Runner(deps)
-        strategies = StrategyService(wiring.conn, wiring.clock, domestic, models, runner)
+        runner = Runner(
+            Deps(
+                wiring.conn,
+                WallTimer(wiring.clock),
+                RunMarket(queries, domestic, products, options),
+                LiveFeeds(recorder),
+                orders,
+                combos,
+                sandbox,
+            )
+        )
+        strategies = StrategyService(
+            wiring.conn, wiring.clock, StrategySources(domestic, models, options), runner
+        )
     # 도구의 disconnect_account와 키 화면의 지우기가 같은 끊기를 쓴다(전략·키·NH 클라이언트·틱).
     connection = (
         ConnectionService(store, pool, recording, keys_url)
         if runner is None
         else ConnectionService(store, pool, recording, keys_url, runner.key_removed)
     )
-    options = OptionService(wiring.conn, wiring.clock, DomesticOptions(pool, master, wiring.clock))
     add_web_login_routes(mcp, login)
     option_switches = OptionSwitches(options.switches, options.set_options, options.set_option_sell)
     switch = (
@@ -207,20 +221,12 @@ def attach(mcp: FastMCP, wiring: Wiring) -> Parts:
     sources = Sources(queries, products, models, lambda: recorder.store, options)
     backtests = BacktestService(wiring.conn, wiring.clock, sources, sandbox)
     register_backtest_tools(mcp, ctx, backtests, limiter, models_url)
-    if orders is not None and strategies is not None:
+    if orders is not None and combos is not None and strategies is not None:
         register_order_tools(mcp, ctx, orders, limiter)
         # 자동 실행 도구도 주문 스위치를 따른다. 사용자가 "자동 실행" 묶음을 켰을 때만 보인다.
         register_strategy_tools(mcp, ctx, strategies, limiter)
-        # 묶음 도구도 주문 스위치를 따르고 "옵션" 묶음을 켰을 때만 보인다. 다리 주문도 같은
-        # OrderService.place_leg로만 나간다(불변식 2).
-        register_combo_tools(
-            mcp,
-            ctx,
-            ComboService(
-                wiring.conn, wiring.clock, ComboDeps(domestic, products, orders), wall_sleep, True
-            ),
-            limiter,
-        )
+        # 묶음 도구도 주문 스위치를 따르고 "옵션" 묶음을 켰을 때만 보인다.
+        register_combo_tools(mcp, ctx, combos, limiter)
     # 주문 스위치가 켜졌으면 get_orders가 응답을 못 받은 주문을 대조한다(UNKNOWN_STATE 안내가
     # get_orders를 가리킨다).
     register_account_tools(

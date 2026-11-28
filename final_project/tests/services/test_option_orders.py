@@ -19,6 +19,7 @@ from fakes import T0, FakeNH, World
 
 from nh_mcp.domain import (
     OptionLimits,
+    OptionScope,
     OrderRequest,
     RiskLimits,
     RunSnapshot,
@@ -213,10 +214,20 @@ class Setup:
         )
 
 
-def run() -> RunSnapshot:
-    """콜 하나를 받는 실행 중인 전략. 1회 2계약, 최대 3계약, 하루 5번, 내년 만료."""
-    scope = StrategyScope(2, 3, 5, Decimal("300000"), T0.replace(year=2027), "hold", "auto")
-    return RunSnapshot("run-1", scope, frozenset({CALL}), 0, 0, Decimal("0"))
+def run(
+    sell: bool = True, premium_daily: Decimal = Decimal("1000000"), today: str | None = "0"
+) -> RunSnapshot:
+    """콜 하나를 받는 실행 중인 옵션 전략. 1회 2계약, 최대 3계약, 하루 5번, 내년 만료.
+
+    옵션 항목은 새 매도 허용(sell)과 하루 프리미엄(premium_daily), today는 오늘 이 전략의 매수
+    프리미엄이다.
+    """
+    options = OptionScope(sell, premium_daily)
+    scope = StrategyScope(
+        2, 3, 5, Decimal("300000"), T0.replace(year=2027), "hold", "auto", "liquidate", options
+    )
+    spent = None if today is None else Decimal(today)
+    return RunSnapshot("run-1", scope, frozenset({CALL}), 0, 0, Decimal("0"), spent)
 
 
 # ---- 미리보기와 승인 문구 ------------------------------------------------------------
@@ -608,6 +619,63 @@ def test_place_auto_goes_through_the_same_option_rules() -> None:
     assert caught.value.rule == "premium_limit"
     assert s.order_calls() == 0
     assert asyncio.run(s.service.place_auto(s.user, run(), BUY)).status == "ACCEPTED"
+
+
+def test_place_auto_blocks_a_new_option_sell_the_scope_did_not_approve() -> None:
+    s = Setup()
+    s.switch("option_sell", True)  # 사용자는 매도를 켰지만 이 전략의 승인은 매도를 빼고 받았다
+
+    with pytest.raises(RiskBlocked) as caught:
+        asyncio.run(s.service.place_auto(s.user, run(sell=False), SELL))
+    assert caught.value.rule == "scope_option_sell"
+    assert s.order_calls() == 0
+    assert asyncio.run(s.service.place_auto(s.user, run(sell=True), SELL)).status == "ACCEPTED"
+
+
+def test_place_auto_counts_a_market_buy_at_the_same_upper_limit_as_the_user_rule() -> None:
+    # 승인 범위 225만 - 1원은 마스터 5.00(125만)으로는 안이지만 오늘 상한가 9.00(225만)으로 넘는다.
+    s = Setup()
+    s.master_upper(CALL, "5.00")
+    s.nh.reply_for(PRICE, CALL, quote("9.00"))
+    s.set_limits(premium_limit(AT_TODAY))
+
+    with pytest.raises(RiskBlocked) as caught:
+        asyncio.run(s.service.place_auto(s.user, run(premium_daily=AT_TODAY - 1), MARKET_BUY))
+    assert caught.value.rule == "scope_premium"
+    assert s.order_calls() == 0
+    placed = asyncio.run(s.service.place_auto(s.user, run(premium_daily=AT_TODAY), MARKET_BUY))
+    assert placed.status == "ACCEPTED"
+
+
+@pytest.mark.parametrize(("live", "counted"), [("9.00", "9.00"), ("3.00", "5.00")])
+def test_the_upper_limit_a_run_counts_its_resting_market_buy_at_is_the_user_rules(
+    live: str, counted: str
+) -> None:
+    """실행기가 `premium_today`에 걸어 둔 시장가 매수를 셀 때 묻는 값. 오늘 시세와 마스터 중 큰
+    쪽이다."""
+    s = Setup()
+    s.master_upper(CALL, "5.00")
+    s.nh.reply_for(PRICE, CALL, quote(live))
+
+    assert asyncio.run(s.service.upper_limit(s.user, CALL)) == Decimal(counted)
+
+
+@pytest.mark.parametrize("symbol", [CALL, NOT_IN_MASTER], ids=["quote_unreadable", "not_in_master"])
+def test_the_upper_limit_for_a_run_is_unknown_without_the_quote_or_the_symbol(symbol: str) -> None:
+    s = Setup()
+    s.master_upper(CALL, "5.00")
+    s.nh.reply_for(PRICE, CALL, {})  # 빈 시세: NH가 모르는 종목에 주는 모양
+
+    assert asyncio.run(s.service.upper_limit(s.user, symbol)) is None
+
+
+def test_place_auto_blocks_an_option_buy_when_the_runs_premium_is_unknown() -> None:
+    s = Setup()
+
+    with pytest.raises(RiskBlocked) as caught:
+        asyncio.run(s.service.place_auto(s.user, run(today=None), BUY))
+    assert caught.value.rule == "scope_premium"
+    assert s.order_calls() == 0
 
 
 # ---- 옵션 보유 기록 -------------------------------------------------------------------
