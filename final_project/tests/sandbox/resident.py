@@ -24,6 +24,7 @@ def session_job(work: SandboxJob) -> SessionJob:
         work.streams,
         work.max_position,
         work.terms,
+        work.contracts,
         datetime.now(KST) + timedelta(days=1),
         work.model,
     )

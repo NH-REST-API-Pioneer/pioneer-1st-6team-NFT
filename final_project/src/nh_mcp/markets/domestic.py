@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
-from typing import Literal
+from typing import Literal, Protocol
 
 from nh_mcp.domain import (
     KST,
@@ -179,6 +179,41 @@ class CandleSeries:
 
     candles: list[Candle]
     complete: bool
+
+
+class Poster(Protocol):
+    """조회를 보내는 쪽. `NHClient`, 또는 그것을 감싼 것."""
+
+    async def post(self, path: str, payload: Mapping[str, JsonValue]) -> JsonObject: ...
+
+
+async def fetch_candles(
+    client: Poster, symbol: str, interval: Interval, period: tuple[date, date], limit: int
+) -> CandleSeries:
+    """끝 날짜를 옮기며 과거로 받는다(Q26). nxt_key는 같은 행을 되풀이해서 따르지 않는다.
+
+    첫 요청은 기간 끝 날까지, 다음 요청은 앞 응답의 가장 이른 날까지 받는다. 그날은 두 번
+    오므로 봉 시작 시각으로 합친다. 멈춤: limit개를 채움, 한 번에 오는 최대보다 적게 옴(기간을
+    다 받음), 시작일 전 봉이 옴, 새 봉이 없음(진전 없음), 요청 상한.
+    """
+    start, end = period
+    path = CHART_MINUTE if interval == "minute" else CHART_DAILY
+    merged: dict[datetime, Candle] = {}
+    until = end
+    complete = False
+    for _ in range(CHART_MAX_PAGES):
+        body = await client.post(path, _chart_request(symbol, interval, start, until))
+        got = parse_candles(body, interval)
+        fresh = [c for c in got if start <= c.at.date() <= end and c.at not in merged]
+        merged.update((c.at, c) for c in fresh)
+        earliest = min((c.at.date() for c in got), default=until)
+        if len(merged) >= limit or len(_rows(body)) < CHART_PAGE_ROWS[interval] or earliest < start:
+            complete = True
+            break
+        if not fresh:
+            break
+        until = earliest
+    return CandleSeries(sorted(merged.values(), key=lambda c: c.at)[-limit:], complete)
 
 
 def _chart_request(symbol: str, interval: Interval, start: date, until: date) -> JsonObject:
@@ -474,35 +509,8 @@ class DomesticMarket:
         period: tuple[date, date],
         limit: int,
     ) -> CandleSeries:
-        """끝 날짜를 옮기며 과거로 받는다(Q26). nxt_key는 같은 행을 되풀이해서 따르지 않는다.
-
-        첫 요청은 기간 끝 날까지, 다음 요청은 앞 응답의 가장 이른 날까지 받는다. 그날은 두 번
-        오므로 봉 시작 시각으로 합친다. 멈춤: limit개를 채움, 한 번에 오는 최대보다 적게 옴(기간을
-        다 받음), 시작일 전 봉이 옴, 새 봉이 없음(진전 없음), 요청 상한.
-        """
         client = await self._pool.client_for(user_id, "domestic")
-        start, end = period
-        path = CHART_MINUTE if interval == "minute" else CHART_DAILY
-        merged: dict[datetime, Candle] = {}
-        until = end
-        complete = False
-        for _ in range(CHART_MAX_PAGES):
-            body = await client.post(path, _chart_request(symbol, interval, start, until))
-            got = parse_candles(body, interval)
-            fresh = [c for c in got if start <= c.at.date() <= end and c.at not in merged]
-            merged.update((c.at, c) for c in fresh)
-            earliest = min((c.at.date() for c in got), default=until)
-            if (
-                len(merged) >= limit
-                or len(_rows(body)) < CHART_PAGE_ROWS[interval]
-                or earliest < start
-            ):
-                complete = True
-                break
-            if not fresh:
-                break
-            until = earliest
-        return CandleSeries(sorted(merged.values(), key=lambda c: c.at)[-limit:], complete)
+        return await fetch_candles(client, symbol, interval, period, limit)
 
     async def account(self, user_id: UserId) -> AccountState:
         client = await self._pool.client_for(user_id, "domestic")

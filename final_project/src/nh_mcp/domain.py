@@ -26,6 +26,9 @@ type Clock = Callable[[], datetime]
 
 type ContractKind = Literal["future", "spread", "call", "put"]
 
+# 옵션인 종목 종류. 주문 규칙, 출력 검사, 체결 계산이 모두 이것으로 옵션을 가른다.
+OPTION_KINDS: frozenset[ContractKind] = frozenset({"call", "put"})
+
 
 @dataclass(frozen=True)
 class Contract:
@@ -43,6 +46,42 @@ class Contract:
     multiplier: Decimal
     strike: Decimal | None
     upper_limit: Decimal | None = None
+
+    def info(self) -> "ContractInfo":
+        return ContractInfo(self.kind, self.expiry, self.strike, self.multiplier, self.underlying)
+
+
+@dataclass(frozen=True)
+class ContractInfo:
+    """전략 코드가 `ctx.contracts`로 보는 종목 하나(M7a). 종목 마스터의 값 그대로다.
+
+    strike는 콜·풋에만 있다. underlying은 마스터의 기초자산 이름이다(코스피200 선물과 월물 옵션은
+    둘 다 "KOSPI").
+    """
+
+    kind: ContractKind
+    expiry: date
+    strike: Decimal | None
+    multiplier: Decimal
+    underlying: str
+
+
+type OptionKind = Literal["call", "put"]
+
+
+@dataclass(frozen=True)
+class OptionSet:
+    """백테스트가 쓸 옵션 종목의 범위(M7a). 서버가 종목 마스터에서 코스피200 월물 옵션 가운데 만기가
+    expiry이고 종류가 kinds에 들고 행사가가 strikes(아래, 위, 둘 다 포함) 안인 것을 고른다.
+    """
+
+    expiry: date
+    strikes: tuple[Decimal, Decimal]
+    kinds: frozenset[OptionKind]
+
+    def __post_init__(self) -> None:
+        if not self.kinds or self.strikes[0] > self.strikes[1]:
+            raise ValueError("kinds는 하나 이상, 행사가는 아래 ≤ 위여야 합니다.")
 
 
 type Side = Literal["buy", "sell"]
@@ -241,6 +280,46 @@ type Structure = Literal[
     "short_strangle",
 ]
 
+# 묶음의 다리 수. 주문 묶음(ComboRequest.legs)과 출력의 combo 표시가 같다.
+COMBO_LEGS = 2
+
+# 콜 하나·풋 하나를 같은 방향으로: (방향, 행사가가 같은가) -> 구조.
+_CALL_AND_PUT: dict[tuple[Side, bool], Structure] = {
+    ("buy", True): "long_straddle",
+    ("buy", False): "long_strangle",
+    ("sell", True): "short_straddle",
+    ("sell", False): "short_strangle",
+}
+
+
+def classify(
+    sides: tuple[Side, Side], contracts: tuple[ContractInfo, ContractInfo]
+) -> Structure | None:
+    """두 다리의 방향과 종목 정보에서 묶음 구조를 읽는다. 받는 구조가 아니면 None.
+
+    두 다리는 같은 품목·만기·승수의 행사가 있는 옵션이어야 한다. 수직 스프레드의 매수형·매도형은
+    가격이 아니라 행사가로 가른다. 콜은 낮은 행사가를, 풋은 높은 행사가를 사면 매수형이다.
+    주문 묶음(`guard.combo`)과 백테스트 묶음(`strategies.backtest`)이 같이 쓴다.
+    """
+    (a, b), (ca, cb) = sides, contracts
+    same_series = (
+        ca.underlying == cb.underlying and ca.expiry == cb.expiry and ca.multiplier == cb.multiplier
+    )
+    ka, kb = ca.strike, cb.strike
+    if not same_series or ka is None or kb is None:
+        return None
+    if ca.kind not in OPTION_KINDS or cb.kind not in OPTION_KINDS:
+        return None
+    if ca.kind == cb.kind:
+        if a == b or ka == kb:
+            return None
+        bought, sold = (ka, kb) if a == "buy" else (kb, ka)
+        debit = bought < sold if ca.kind == "call" else bought > sold
+        return "debit_vertical" if debit else "credit_vertical"
+    if a != b:
+        return None
+    return _CALL_AND_PUT[a, ka == kb]
+
 
 @dataclass(frozen=True)
 class Unbounded:
@@ -346,6 +425,14 @@ class TickBand:
     tick: Decimal
 
 
+def tick_at(ticks: tuple[TickBand, ...], price: Decimal) -> Decimal:
+    """그 가격의 호가 단위. 칸 경계 가격은 위 칸을 쓴다. 맞는 칸이 없으면 0(모름).
+
+    ticks는 from_price 오름차순이고 첫 칸은 0에서 시작한다. 선물은 칸이 하나다.
+    """
+    return next((b.tick for b in reversed(ticks) if price >= b.from_price), Decimal(0))
+
+
 @dataclass(frozen=True)
 class InstrumentRules:
     """ticks는 from_price 오름차순이고 첫 칸은 0에서 시작한다. 선물은 칸이 하나다."""
@@ -355,8 +442,7 @@ class InstrumentRules:
     session: Session
 
     def tick_at(self, price: Decimal) -> Decimal:
-        """그 가격의 호가 단위. 칸 경계 가격은 위 칸을 쓴다. 맞는 칸이 없으면 0(모름)."""
-        return next((b.tick for b in reversed(self.ticks) if price >= b.from_price), Decimal(0))
+        return tick_at(self.ticks, price)
 
 
 @dataclass(frozen=True)
@@ -513,10 +599,14 @@ type StrategyEvent = MarketEvent | FillEvent
 
 @dataclass(frozen=True)
 class Target:
-    """종목 하나의 목표 포지션(부호 있는 계약 수). price가 None이면 시장가, 있으면 지정가."""
+    """종목 하나의 목표 포지션(부호 있는 계약 수). price가 None이면 시장가, 있으면 지정가.
+
+    combo는 옵션 묶음 표시다(M7a). 한 출력에서 같은 값을 단 두 목표가 묶음 하나다.
+    """
 
     position: int
     price: Decimal | None = None
+    combo: str | None = None
 
 
 # 이벤트 하나에 대한 전략 출력. None은 그대로 둔다.
@@ -525,9 +615,12 @@ type Output = Mapping[str, Target] | None
 
 @dataclass(frozen=True)
 class SymbolTerms:
-    """종목 하나의 체결 조건. 수수료는 체결 1건·1계약당 금액이다."""
+    """종목 하나의 체결 조건. 수수료는 체결 1건·1계약당 금액이다.
 
-    tick: Decimal
+    ticks는 `InstrumentRules.ticks`와 같은 가격대별 호가 단위이고 `tick_at`으로 고른다.
+    """
+
+    ticks: tuple[TickBand, ...]
     multiplier: Decimal
     fee_per_fill: Decimal
 
@@ -564,7 +657,8 @@ class SandboxJob:
     """격리 실행기에 보내는 일 한 건. 코드는 문자열 그대로 넘기기만 한다.
 
     streams는 종목마다 받는 흐름이다. 전략은 이 종목에만 목표를 낼 수 있고, 목표의 절댓값은
-    max_position을 넘을 수 없다. terms는 streams와 같은 종목마다 체결 조건이다.
+    max_position을 넘을 수 없다. terms는 streams와 같은 종목마다 체결 조건, contracts는 같은
+    종목마다 전략에 보이는 종목 정보(`ctx.contracts`)다.
     model은 사용자가 올린 모델 파일의 내용(없으면 None)이다. 서버는 열어 보지 않고 넘기기만 하고,
     전략 컨테이너 안에서만 읽힌다. 수십 MB라 repr에 넣지 않는다.
     """
@@ -574,6 +668,7 @@ class SandboxJob:
     streams: Streams
     max_position: int
     terms: Mapping[str, SymbolTerms]
+    contracts: Mapping[str, ContractInfo]
     events: list[MarketEvent]
     model: bytes | None = field(default=None, repr=False)
 
@@ -606,6 +701,7 @@ class SessionJob:
     streams: Streams
     max_position: int
     terms: Mapping[str, SymbolTerms]
+    contracts: Mapping[str, ContractInfo]
     expires_at: datetime
     model: bytes | None = field(default=None, repr=False)
 

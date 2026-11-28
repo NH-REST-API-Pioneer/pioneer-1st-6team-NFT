@@ -8,16 +8,21 @@ import base64
 import json
 import re
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
+from itertools import pairwise
 from typing import Literal, Protocol, cast
 
 from nh_mcp.domain import (
+    COMBO_LEGS,
     KST,
     MAX_MODEL_BYTES,
+    OPTION_KINDS,
     BarEvent,
     BookEvent,
     Candle,
+    ContractInfo,
+    ContractKind,
     FillEvent,
     JsonValue,
     MarketEvent,
@@ -32,7 +37,9 @@ from nh_mcp.domain import (
     Streams,
     SymbolTerms,
     Target,
+    TickBand,
     TickEvent,
+    tick_at,
 )
 
 TOKEN_HEADER = "x-sandbox-token"
@@ -53,15 +60,25 @@ _EVENT_KEYS = {
 }
 _FILL_KEYS = frozenset({"type", "symbol", "at", "side", "qty", "price"})
 # model은 늘 있다(없으면 null). 키가 정확히 맞는지만 보면 되게 한다.
-_JOB_KEYS = frozenset({"code", "params", "streams", "max_position", "terms", "events", "model"})
+_JOB_KEYS = frozenset(
+    {"code", "params", "streams", "max_position", "terms", "contracts", "events", "model"}
+)
 # 세션을 여는 본문은 일에서 이벤트를 빼고 만료 시각을 더했다.
 _SESSION_KEYS = (_JOB_KEYS - {"events"}) | {"expires_at"}
-_TERMS_KEYS = frozenset({"tick", "multiplier", "fee_per_fill"})
+_TERMS_KEYS = frozenset({"ticks", "multiplier", "fee_per_fill"})
+_CONTRACT_KEYS = frozenset({"kind", "expiry", "strike", "multiplier", "underlying"})
+# 만기일은 YYYY-MM-DD만. fromisoformat은 "20261210" 같은 다른 ISO 모양도 받아서 먼저 거른다.
+_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+# 마스터의 기초자산 이름("KOSPI", "KOSDAQ150" 등)은 몇 글자다. 본문이 커지지 않게만 묶는다.
+MAX_UNDERLYING = 64
 _REPLY_KEYS = frozenset({"status", "outputs", "index", "detail"})
 _FAILED_KEYS = frozenset({"status", "detail"})
 _OPENED_KEYS = frozenset({"status", "session_id"})
 _FED_KEYS = frozenset({"status", "output"})
-_TARGET_KEYS = (frozenset({"position"}), frozenset({"position", "price"}))
+# 목표의 키. position은 꼭 있고 price·combo는 선택이다.
+_TARGET_KEYS = frozenset({"position", "price", "combo"})
+# 묶음 표시(M7a). 짧은 영문·숫자 이름만 받는다(출력 한 줄과 기록이 커지지 않게).
+_COMBO = re.compile(r"[A-Za-z0-9_-]{1,32}")
 
 
 # 세션 식별자. 실행기가 secrets.token_urlsafe(32)로 만든다(추측할 수 없는 43자).
@@ -83,6 +100,9 @@ class OutputContract(Protocol):
 
     @property
     def terms(self) -> Mapping[str, SymbolTerms]: ...
+
+    @property
+    def contracts(self) -> Mapping[str, ContractInfo]: ...
 
 
 def _price(value: Decimal) -> str:
@@ -141,15 +161,37 @@ def event_to_wire(event: StrategyEvent) -> dict[str, JsonValue]:
             }
 
 
+def _target_to_wire(target: Target) -> dict[str, JsonValue]:
+    """combo는 묶음 다리에만 쓴다. 선물 출력의 모양은 M7a 전과 같다."""
+    wire: dict[str, JsonValue] = {
+        "position": target.position,
+        "price": None if target.price is None else _price(target.price),
+    }
+    if target.combo is not None:
+        wire["combo"] = target.combo
+    return wire
+
+
 def output_to_wire(output: Output) -> JsonValue:
     if output is None:
         return None
+    return {symbol: _target_to_wire(target) for symbol, target in output.items()}
+
+
+def contracts_to_wire(contracts: Mapping[str, ContractInfo]) -> dict[str, JsonValue]:
+    """종목 정보를 전략이 `ctx.contracts`로 받는 모양으로. 값은 모두 문자열(strike는 옵션만)이다.
+
+    행사가는 정규화한다(마스터의 "760.00"은 "760", "752.50"은 "752.5").
+    """
     return {
         symbol: {
-            "position": target.position,
-            "price": None if target.price is None else _price(target.price),
+            "kind": c.kind,
+            "expiry": c.expiry.isoformat(),
+            "strike": None if c.strike is None else _price(c.strike.normalize()),
+            "multiplier": _price(c.multiplier),
+            "underlying": c.underlying,
         }
-        for symbol, target in output.items()
+        for symbol, c in sorted(contracts.items())
     }
 
 
@@ -160,7 +202,7 @@ def job_to_json(job: SandboxJob) -> dict[str, JsonValue]:
     }
     terms: dict[str, JsonValue] = {
         symbol: {
-            "tick": _price(t.tick),
+            "ticks": [[_price(b.from_price), _price(b.tick)] for b in t.ticks],
             "multiplier": _price(t.multiplier),
             "fee_per_fill": _price(t.fee_per_fill),
         }
@@ -172,6 +214,7 @@ def job_to_json(job: SandboxJob) -> dict[str, JsonValue]:
         "streams": streams,
         "max_position": job.max_position,
         "terms": terms,
+        "contracts": contracts_to_wire(job.contracts),
         "events": [event_to_wire(e) for e in job.events],
         "model": None if job.model is None else base64.b64encode(job.model).decode("ascii"),
     }
@@ -180,7 +223,16 @@ def job_to_json(job: SandboxJob) -> dict[str, JsonValue]:
 def session_to_json(job: SessionJob) -> dict[str, JsonValue]:
     """세션을 여는 본문. 일 본문에서 이벤트를 빼고 만료 시각을 더한 것이다."""
     body = job_to_json(
-        SandboxJob(job.code, job.params, job.streams, job.max_position, job.terms, [], job.model)
+        SandboxJob(
+            job.code,
+            job.params,
+            job.streams,
+            job.max_position,
+            job.terms,
+            job.contracts,
+            [],
+            job.model,
+        )
     )
     del body["events"]
     return {**body, "expires_at": _stamp(job.expires_at)}
@@ -378,17 +430,42 @@ def _streams(raw: object) -> dict[str, frozenset[Stream]] | None:
     return streams
 
 
+def _ticks(raw: object) -> tuple[TickBand, ...] | None:
+    """[[시작 가격, 호가 단위], ...]. 첫 칸은 0에서 시작하고 시작 가격은 오름차순이다.
+
+    단위는 0보다 크다. 하나라도 어기면 None.
+    """
+    if not isinstance(raw, list) or not raw:
+        return None
+    bands: list[TickBand] = []
+    for item in cast(list[object], raw):
+        if not isinstance(item, list):
+            return None
+        match cast(list[object], item):
+            case [from_price, tick]:
+                checked_from, checked_tick = _decimal(from_price), _decimal(tick)
+            case _:
+                return None
+        if checked_from is None or checked_tick is None or checked_tick <= 0:
+            return None
+        bands.append(TickBand(checked_from, checked_tick))
+    starts = [b.from_price for b in bands]
+    if starts[0] != 0 or any(low >= high for low, high in pairwise(starts)):
+        return None
+    return tuple(bands)
+
+
 def _symbol_terms(raw: object) -> SymbolTerms | None:
     if not isinstance(raw, dict) or frozenset(cast(dict[str, object], raw)) != _TERMS_KEYS:
         return None
     item = cast(dict[str, object], raw)
-    tick, multiplier = _decimal(item["tick"]), _decimal(item["multiplier"])
+    ticks, multiplier = _ticks(item["ticks"]), _decimal(item["multiplier"])
     fee = _decimal(item["fee_per_fill"])
-    if tick is None or multiplier is None or fee is None:
+    if ticks is None or multiplier is None or fee is None:
         return None
-    if tick <= 0 or multiplier <= 0 or fee < 0:
+    if multiplier <= 0 or fee < 0:
         return None
-    return SymbolTerms(tick, multiplier, fee)
+    return SymbolTerms(ticks, multiplier, fee)
 
 
 def _terms(raw: object, symbols: frozenset[str]) -> dict[str, SymbolTerms] | None:
@@ -402,6 +479,65 @@ def _terms(raw: object, symbols: frozenset[str]) -> dict[str, SymbolTerms] | Non
             return None
         terms[symbol] = checked
     return terms
+
+
+def _day(raw: object) -> date | None:
+    if not isinstance(raw, str) or _DAY.fullmatch(raw) is None:
+        return None
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def _kind(raw: object) -> ContractKind | None:
+    if not isinstance(raw, str):
+        return None
+    match raw:
+        case "future" | "spread" | "call" | "put" as kind:
+            return kind
+        case _:
+            return None
+
+
+def _strike(raw: object, kind: ContractKind) -> tuple[Decimal | None] | None:
+    """콜·풋은 0보다 큰 소수 문자열, 선물·스프레드는 null. 맞으면 (값,), 아니면 None."""
+    if kind not in OPTION_KINDS:
+        return (None,) if raw is None else None
+    strike = _decimal(raw)
+    return None if strike is None or strike <= 0 else (strike,)
+
+
+def _contract_info(raw: object) -> ContractInfo | None:
+    """{"kind", "expiry": YYYY-MM-DD, "strike", "multiplier", "underlying"}. 틀리면 None."""
+    if not isinstance(raw, dict) or frozenset(cast(dict[str, object], raw)) != _CONTRACT_KEYS:
+        return None
+    item = cast(dict[str, object], raw)
+    kind, expiry, multiplier = (
+        _kind(item["kind"]),
+        _day(item["expiry"]),
+        _decimal(item["multiplier"]),
+    )
+    strike = None if kind is None else _strike(item["strike"], kind)
+    underlying = item["underlying"]
+    if kind is None or strike is None or expiry is None or multiplier is None or multiplier <= 0:
+        return None
+    if not isinstance(underlying, str) or not 0 < len(underlying) <= MAX_UNDERLYING:
+        return None
+    return ContractInfo(kind, expiry, strike[0], multiplier, underlying)
+
+
+def _contracts(raw: object, symbols: frozenset[str]) -> dict[str, ContractInfo] | None:
+    """흐름을 선언한 종목마다 정확히 하나씩."""
+    if not isinstance(raw, dict) or frozenset(cast(dict[str, object], raw)) != symbols:
+        return None
+    contracts: dict[str, ContractInfo] = {}
+    for symbol, item in cast(dict[str, object], raw).items():
+        checked = _contract_info(item)
+        if checked is None:
+            return None
+        contracts[symbol] = checked
+    return contracts
 
 
 def _events(raw: object, streams: Mapping[str, frozenset[Stream]]) -> list[MarketEvent] | None:
@@ -432,7 +568,7 @@ def _model(raw: object) -> tuple[bytes | None] | None:
 
 
 def job_from_json(raw: object) -> SandboxJob | None:
-    """실행기가 받은 본문을 일로 바꾼다. 키가 정확히 일곱 개이고 모양이 모두 맞아야 한다."""
+    """실행기가 받은 본문을 일로 바꾼다. 키가 정확히 여덟 개이고 모양이 모두 맞아야 한다."""
     if not isinstance(raw, dict) or frozenset(cast(dict[str, object], raw)) != _JOB_KEYS:
         return None
     body = cast(dict[str, object], raw)
@@ -442,17 +578,25 @@ def job_from_json(raw: object) -> SandboxJob | None:
         return None
     if max_position is None or max_position < 0:
         return None
-    terms, events = _terms(body["terms"], frozenset(streams)), _events(body["events"], streams)
-    model = _model(body["model"])
-    if terms is None or events is None or model is None:
+    symbols = frozenset(streams)
+    terms, contracts = _terms(body["terms"], symbols), _contracts(body["contracts"], symbols)
+    events, model = _events(body["events"], streams), _model(body["model"])
+    if terms is None or contracts is None or events is None or model is None:
         return None
     return SandboxJob(
-        code, cast(dict[str, JsonValue], params), streams, max_position, terms, events, model[0]
+        code,
+        cast(dict[str, JsonValue], params),
+        streams,
+        max_position,
+        terms,
+        contracts,
+        events,
+        model[0],
     )
 
 
 def session_from_json(raw: object) -> SessionJob | None:
-    """세션을 여는 본문을 일로 바꾼다. 키가 정확히 일곱 개, 만료는 KST ISO 초 단위 시각이다.
+    """세션을 여는 본문을 일로 바꾼다. 키가 정확히 여덟 개, 만료는 KST ISO 초 단위 시각이다.
 
     만료 시각이 지났는지, 7일을 넘는지는 실행기가 본다(지금 시각이 필요하다).
     """
@@ -466,28 +610,67 @@ def session_from_json(raw: object) -> SessionJob | None:
     if expires_at is None or job is None:
         return None
     return SessionJob(
-        job.code, job.params, job.streams, job.max_position, job.terms, expires_at, job.model
+        job.code,
+        job.params,
+        job.streams,
+        job.max_position,
+        job.terms,
+        job.contracts,
+        expires_at,
+        job.model,
     )
 
 
+def _combo(raw: object) -> tuple[str | None] | None:
+    """null이면 (None,), 짧은 이름이면 (이름,), 아니면 None."""
+    if raw is None:
+        return (None,)
+    if isinstance(raw, str) and _COMBO.fullmatch(raw) is not None:
+        return (raw,)
+    return None
+
+
 def _target(raw: object) -> Target:
-    if not isinstance(raw, dict) or frozenset(cast(dict[str, object], raw)) not in _TARGET_KEYS:
+    if not isinstance(raw, dict):
         raise BadOutput
     item = cast(dict[str, object], raw)
+    if "position" not in item or not frozenset(item) <= _TARGET_KEYS:
+        raise BadOutput
     position = _int(item["position"])
     if position is None:
         raise BadOutput
     price = _optional_decimal(item.get("price"))
     if price is None or (price[0] is not None and price[0] <= 0):
         raise BadOutput
-    return Target(position, price[0])
+    combo = _combo(item.get("combo"))
+    if combo is None:
+        raise BadOutput
+    return Target(position, price[0], combo[0])
+
+
+def _check_combos(output: Mapping[str, Target], job: OutputContract) -> None:
+    """같은 combo 표시는 꼭 두 목표에, 둘 다 옵션 종목의 지정가에만. 어기면 BadOutput.
+
+    다리가 묶음 구조인지는 지금 포지션을 알아야 해서 체결 계산(`strategies/backtest.py`)이 본다.
+    """
+    legs: dict[str, int] = {}
+    for symbol, target in output.items():
+        if target.combo is None:
+            continue
+        contract = job.contracts.get(symbol)
+        if contract is None or contract.kind not in OPTION_KINDS or target.price is None:
+            raise BadOutput
+        legs[target.combo] = legs.get(target.combo, 0) + 1
+    if any(count != COMBO_LEGS for count in legs.values()):
+        raise BadOutput
 
 
 def output_from_wire(raw: object, job: OutputContract) -> Output:
     """전략 출력 하나를 검사하고 바꾼다. 어기면 BadOutput.
 
-    null 또는 {종목: {"position": 정수, "price": 소수 문자열(생략·null이면 시장가)}}. 종목은
-    선언한 흐름의 종목만, |position| ≤ max_position, 가격은 0보다 크고 그 종목 틱의 배수.
+    null 또는 {종목: {"position": 정수, "price": 소수 문자열(생략·null이면 시장가), "combo": 묶음
+    표시(선택)}}. 종목은 선언한 흐름의 종목만, |position| ≤ max_position, 가격은 0보다 크고 그 종목
+    그 가격대 틱의 배수. 같은 combo 표시는 옵션 종목의 지정가 목표 둘에만.
     """
     if raw is None:
         return None
@@ -501,9 +684,10 @@ def output_from_wire(raw: object, job: OutputContract) -> Output:
         target = _target(item)
         if abs(target.position) > job.max_position:
             raise BadOutput
-        if target.price is not None and target.price % terms.tick != 0:
+        if target.price is not None and target.price % tick_at(terms.ticks, target.price) != 0:
             raise BadOutput
         output[symbol] = target
+    _check_combos(output, job)
     return output
 
 

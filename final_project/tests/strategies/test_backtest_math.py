@@ -1,16 +1,30 @@
 """한 종목 일봉, 고정 수량의 손 계산(M3에서 옮김). 봉마다 신호대로 목표를 내는 전략을 돌린다."""
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
 from fakes import scripted_outputs, signal_targets
 
-from nh_mcp.domain import KST, BarEvent, Candle, MarketEvent, Output, SymbolTerms
+from nh_mcp.domain import (
+    KST,
+    BarEvent,
+    Candle,
+    ContractInfo,
+    MarketEvent,
+    Output,
+    SymbolTerms,
+    TickBand,
+)
 from nh_mcp.strategies.backtest import EventReport, simulate_events
 
 SYMBOL = "A"
-TERMS = {SYMBOL: SymbolTerms(Decimal("0.05"), Decimal("250000"), Decimal("1000"))}
+TERMS = {
+    SYMBOL: SymbolTerms(
+        (TickBand(Decimal(0), Decimal("0.05")),), Decimal("250000"), Decimal("1000")
+    )
+}
+CONTRACTS = {SYMBOL: ContractInfo("future", date(2026, 12, 10), None, Decimal("250000"), "KOSPI")}
 START = datetime(2026, 11, 2, tzinfo=KST)
 
 type Row = tuple[str, str, str]
@@ -28,11 +42,11 @@ def bars(rows: list[Row]) -> list[MarketEvent]:
 
 def outputs(rows: list[Row], quantity: int = 1) -> list[Output]:
     targets = signal_targets(SYMBOL, [signal for _, _, signal in rows], quantity)
-    return scripted_outputs(bars(rows), targets, TERMS)
+    return scripted_outputs(bars(rows), targets, TERMS, CONTRACTS)
 
 
 def simulate(rows: list[Row], quantity: int = 1) -> EventReport:
-    return simulate_events(bars(rows), outputs(rows, quantity), TERMS)
+    return simulate_events(bars(rows), outputs(rows, quantity), TERMS, CONTRACTS)
 
 
 # (open, close, signal)
@@ -153,8 +167,8 @@ def test_outputs_not_matching_fed_events_raise() -> None:
     assert len(fed) == 3
     without_fill = [fed[0], fed[2]]
     with pytest.raises(ValueError):
-        simulate_events(bars(rows), without_fill, TERMS)
+        simulate_events(bars(rows), without_fill, TERMS, CONTRACTS)
     with pytest.raises(ValueError):
-        simulate_events(bars(rows), [*fed, None], TERMS)
+        simulate_events(bars(rows), [*fed, None], TERMS, CONTRACTS)
     with pytest.raises(ValueError):
-        simulate_events([], [None], TERMS)
+        simulate_events([], [None], TERMS, CONTRACTS)

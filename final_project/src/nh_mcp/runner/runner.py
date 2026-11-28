@@ -322,6 +322,7 @@ class Runner:
             streams=run.streams,
             max_position=run.scope.max_position,
             terms={s: info.terms for s, info in infos.items()},
+            contracts={s: info.contract for s, info in infos.items()},
             expires_at=run.scope.expires_at,
             model=model,
         )
@@ -378,7 +379,7 @@ class Runner:
         run = row.run
         # 닫기에는 세션 식별자만 쓴다. 출력 검사용 계약은 비워 둔다.
         placeholder = SessionJob(
-            "", run.params, run.streams, run.scope.max_position, {}, run.scope.expires_at
+            "", run.params, run.streams, run.scope.max_position, {}, {}, run.scope.expires_at
         )
         try:
             await self._deps.sessions.close(SessionHandle(row.session_id, placeholder))

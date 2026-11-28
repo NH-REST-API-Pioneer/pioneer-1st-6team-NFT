@@ -6,7 +6,7 @@ import하지 않는다(이미지에 없다). 전략 코드를 exec하는 곳은 
 전략 코드는 on_event(event, ctx)(필수)와 init(ctx)(선택, 불러올 때 한 번)를 둔다.
 
 프로토콜은 한 줄 JSON씩이다.
-- 실행기 → {"code", "params", "streams", "model": 참거짓}
+- 실행기 → {"code", "params", "streams", "contracts", "model": 참거짓}
 - model이 true면 실행기 → {"model_chunk": base64} 여러 줄과 {"model_end": true}. 하네스는 받는 대로
   /tmp/model에 쓴다(전략 코드를 불러오기 전이다). ctx.model_path가 그 경로가 된다.
 - 하네스 → {"ready": true} 또는 {"error": 사유, "detail"}
@@ -79,10 +79,13 @@ class Context:
 
     positions는 체결된 것만 센 종목별 포지션(부호 있는 정수), history는 그 종목·간격의 지난 봉
     (이번 이벤트 앞까지, 오래된 것부터)이다. 틱은 쌓지 않는다. 둘 다 부를 때마다 복사본을 준다.
+    contracts는 선언한 종목마다 종목 정보({"kind", "expiry", "strike", "multiplier", "underlying"},
+    값은 문자열이고 옵션이 아니면 strike는 None)다.
     """
 
-    def __init__(self, params: object, symbols: list[str]) -> None:
+    def __init__(self, params: object, symbols: list[str], contracts: object) -> None:
         self.params = params
+        self.contracts = contracts
         self.model_path: str | None = None
         self._positions = dict.fromkeys(symbols, 0)
         self._bars: dict[tuple[object, object], list[object]] = {}
@@ -218,7 +221,8 @@ class Harness:
         if setup is None:
             return
         # 실행기가 보낸 줄이라 streams는 종목 → 흐름 목록이다. 포지션은 종목마다 0에서 시작한다.
-        ctx = Context(setup.get("params"), [*cast(dict[str, object], setup.get("streams"))])
+        streams = cast(dict[str, object], setup.get("streams"))
+        ctx = Context(setup.get("params"), [*streams], setup.get("contracts"))
         if setup.get("model") is True:
             if not self.receive_model(MODEL_PATH):
                 return

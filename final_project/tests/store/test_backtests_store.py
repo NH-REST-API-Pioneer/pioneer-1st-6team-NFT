@@ -8,7 +8,8 @@ from nh_mcp.store.backtests import NewRun, RunKey
 
 NOW = datetime(2026, 12, 1, 1, 0, tzinfo=UTC)
 STREAMS = '{"A016C000":["minute"]}'
-KEY = RunKey("domestic", STREAMS, "ab" * 32, '{"window":"20"}', None)
+KEY = RunKey("domestic", STREAMS, "ab" * 32, '{"window":"20"}', None, None)
+DECEMBER = '{"expiry":"2026-12-10","kinds":["call"],"strikes":["750","760"]}'
 
 
 def two_users(conn: sqlite3.Connection) -> tuple[UserId, UserId]:
@@ -47,6 +48,7 @@ def test_success_is_found_only_for_the_same_key() -> None:
         replace(KEY, code_hash="cd" * 32),
         replace(KEY, params='{"window":"21"}'),
         replace(KEY, model_hash="ef" * 32),
+        replace(KEY, options=DECEMBER),
         replace(KEY, market="overseas"),
     ):
         assert backtests.has_success(conn, user_a, other) is False
@@ -66,15 +68,32 @@ def test_model_hash_matches_only_the_same_hash_or_both_none() -> None:
     assert backtests.has_success(conn, user_a, KEY) is True
 
 
+def test_option_range_matches_only_the_same_range_or_both_none() -> None:
+    """옵션으로 돌린 기록은 옵션 없는 키(preview_strategy)와 다르다. 범위가 같아야 같다."""
+    conn = db.connect(":memory:")
+    user_a, _ = two_users(conn)
+    with_options = replace(KEY, options=DECEMBER)
+    run_id = backtests.record(conn, run_for(user_a, with_options), NOW)
+
+    assert backtests.has_success(conn, user_a, with_options) is True
+    assert backtests.code_for(conn, user_a, with_options) is not None
+    assert backtests.has_success(conn, user_a, KEY) is False
+    assert backtests.code_for(conn, user_a, KEY) is None
+    wider = DECEMBER.replace('"760"', '"765"')
+    assert backtests.has_success(conn, user_a, replace(KEY, options=wider)) is False
+    row = conn.execute("SELECT options FROM backtest_runs WHERE id = ?", (run_id,)).fetchone()
+    assert row == (DECEMBER,)
+
+
 def test_streams_and_null_model_are_stored_as_given() -> None:
     conn = db.connect(":memory:")
     user_a, _ = two_users(conn)
     run_id = backtests.record(conn, run_for(user_a), NOW)
 
     row = conn.execute(
-        "SELECT user_id, streams, model_hash FROM backtest_runs WHERE id = ?", (run_id,)
+        "SELECT user_id, streams, model_hash, options FROM backtest_runs WHERE id = ?", (run_id,)
     ).fetchone()
-    assert row == (user_a, STREAMS, None)
+    assert row == (user_a, STREAMS, None, None)
 
 
 def test_failed_runs_do_not_count() -> None:

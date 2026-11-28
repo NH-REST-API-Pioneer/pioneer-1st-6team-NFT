@@ -12,16 +12,25 @@ from pathlib import Path
 
 import pytest
 
-from nh_mcp.domain import BarEvent, Candle, MarketEvent, SandboxJob, SandboxResult, SymbolTerms
+from nh_mcp.domain import (
+    BarEvent,
+    Candle,
+    MarketEvent,
+    SandboxJob,
+    SandboxResult,
+    SymbolTerms,
+    TickBand,
+)
 from nh_mcp.sandbox import container
 from nh_mcp.sandbox.container import MAX_LINE, MAX_STDERR, MAX_STDOUT, run_in_container
 
-from .wire import T0, bars, job
+from .wire import T0, bars, futures, job
 
 # 실제 근월물 코드 길이(8자)의 두 종목.
 NEAR, FAR = "A756C000", "A756D000"
 TERMS = {
-    symbol: SymbolTerms(Decimal("0.05"), Decimal("250000"), Decimal("0")) for symbol in (NEAR, FAR)
+    symbol: SymbolTerms((TickBand(Decimal(0), Decimal("0.05")),), Decimal("250000"), Decimal("0"))
+    for symbol in (NEAR, FAR)
 }
 # 이벤트마다 두 종목 목표를 낸다. 지금 포지션(0)이라 체결은 나지 않는다.
 BOTH = f"""
@@ -52,6 +61,7 @@ def test_two_symbol_target_on_every_event_runs_25000_events(sandbox_image: str) 
         streams={NEAR: frozenset({"minute"}), FAR: frozenset({"minute"})},
         max_position=1,
         terms=TERMS,
+        contracts=futures(NEAR, FAR),
         events=events,
     )
     reply = asyncio.run(run_in_container(work, sandbox_image))

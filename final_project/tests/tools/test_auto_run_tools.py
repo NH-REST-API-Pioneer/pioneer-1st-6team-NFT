@@ -52,6 +52,7 @@ from nh_mcp.guard.risk import EXPIRY_WARN_DAYS
 from nh_mcp.markets.domestic import DomesticMarket
 from nh_mcp.markets.domestic_master import DomesticMaster
 from nh_mcp.markets.domestic_products import DomesticProducts
+from nh_mcp.markets.options import DomesticOptions
 from nh_mcp.models.store import ModelStore
 from nh_mcp.nh import limits as nh_limits
 from nh_mcp.ops.rate_limit import LIMITS, RateLimiter
@@ -59,6 +60,7 @@ from nh_mcp.runner.runner import Runner
 from nh_mcp.sandbox.client import SandboxBusy, SandboxClient, SessionHandle
 from nh_mcp.server import build_server
 from nh_mcp.services.backtest import BacktestService, Sources, code_hash, run_key
+from nh_mcp.services.options import OptionService
 from nh_mcp.services.queries import QueryService
 from nh_mcp.services.strategy import (
     MAX_LISTED_EVENTS,
@@ -134,6 +136,7 @@ class Bench:
             DomesticProducts(rig.pool, timer),
             self.models,
             lambda: rig.recorder.store,
+            OptionService(self.conn, timer, DomesticOptions(rig.pool, master, timer)),
         )
         sandbox = SandboxClient(
             "http://executor.test", "t" * 40, transport=httpx2.MockTransport(FakeSandbox())
@@ -146,7 +149,7 @@ class Bench:
         self, user: UserId, code: str = CODE, model: ModelHash | None = None, symbol: str = SYMBOL
     ) -> None:
         streams: Streams = {symbol: frozenset({"minute"})}
-        key = run_key(code, {}, streams, model)
+        key = run_key(code, {}, streams, model, None)
         period = (date(2026, 11, 2), date(2026, 11, 30))
         run = NewRun(user, key, code, "{}", period, None, None, 5, SUCCESS, None)
         record(self.conn, run, T0)

@@ -28,7 +28,6 @@ from nh_mcp.domain import (
 from nh_mcp.guard.combo import (
     COMBO_LOSS_LIMIT,
     COMBO_UNSUPPORTED,
-    classify,
     evaluate_combo,
     leg_limit_price,
     max_loss,
@@ -153,7 +152,6 @@ def test_each_structure_has_its_hand_computed_max_loss(
 
     assert p is not None
     assert (p.structure, p.max_loss) == (structure, loss)
-    assert classify(request, contracts) == structure
 
 
 def test_net_debit_is_buys_minus_sells_and_negative_for_credit() -> None:
@@ -257,12 +255,11 @@ REJECTED: list[tuple[str, tuple[ComboRequest, tuple[Contract, Contract]]]] = [
 
 
 @pytest.mark.parametrize("case", [case[1] for case in REJECTED], ids=[case[0] for case in REJECTED])
-def test_unsupported_combo_has_no_structure_and_no_plan(
+def test_unsupported_combo_has_no_plan(
     case: tuple[ComboRequest, tuple[Contract, Contract]],
 ) -> None:
     request, contracts = case
 
-    assert classify(request, contracts) is None
     assert plan(request, contracts) is None
 
 

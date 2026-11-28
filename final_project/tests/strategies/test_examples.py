@@ -5,7 +5,7 @@ import ast
 import asyncio
 import runpy
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from importlib import import_module
 from pathlib import Path
@@ -18,10 +18,12 @@ from nh_mcp.domain import (
     BarEvent,
     BookEvent,
     Candle,
+    ContractInfo,
     JsonValue,
     MarketEvent,
     SandboxJob,
     SymbolTerms,
+    TickBand,
     TickEvent,
 )
 from nh_mcp.sandbox.container import run_in_container
@@ -43,6 +45,8 @@ type OnEvent = Callable[[Event, object], object]
 SYMBOL = "A016C000"
 # 격리 테스트(tests/sandbox/conftest.py)의 세션 장치: 전략 이미지를 빌드하고 이름을 준다.
 sandbox_image = import_module("sandbox.conftest").sandbox_image
+# 예제 종목의 정보. 코스피200 F 202612와 같은 값이다(마스터의 기초자산 이름은 "KOSPI").
+FUTURE = ContractInfo("future", date(2026, 12, 10), None, Decimal("250000"), "KOSPI")
 
 
 class Ctx:
@@ -256,7 +260,10 @@ def test_pair_example_runs_in_the_real_container(sandbox_image: str) -> None:
     a_bars = flat_bars("A", ["100"] * 6)
     b_bars = flat_bars("B", ["99", "99", "99", "97", "99", "99"])
     events = [e for pair in zip(a_bars, b_bars, strict=True) for e in pair]
-    terms = {s: SymbolTerms(Decimal("0.05"), Decimal("250000"), Decimal("0")) for s in "AB"}
+    terms = {
+        s: SymbolTerms((TickBand(Decimal(0), Decimal("0.05")),), Decimal("250000"), Decimal("0"))
+        for s in "AB"
+    }
     params: dict[str, JsonValue] = {
         "a": "A",
         "b": "B",
@@ -270,13 +277,14 @@ def test_pair_example_runs_in_the_real_container(sandbox_image: str) -> None:
         streams={"A": frozenset({"minute"}), "B": frozenset({"minute"})},
         max_position=1,
         terms=terms,
+        contracts={"A": FUTURE, "B": FUTURE},
         events=events,
     )
 
     reply = asyncio.run(run_in_container(job, sandbox_image, wall_seconds=8.0))
 
     assert reply.status == "ok", reply
-    report = simulate_events(events, reply.outputs, terms)
+    report = simulate_events(events, reply.outputs, terms, job.contracts)
     # 4분: a 99.95 매도, b 99.05 매수. 5분: a 100.05 매수, b 98.95 매도.
     assert [(t.symbol, t.side, t.entry_price, t.exit_price) for t in report.trades] == [
         ("A", "sell", Decimal("99.95"), Decimal("100.05")),
@@ -392,20 +400,23 @@ def test_tick_example_params_are_json_safe() -> None:
 
 @pytest.mark.docker
 def test_tick_example_runs_in_the_real_container(sandbox_image: str) -> None:
-    terms = {"A": SymbolTerms(Decimal("0.05"), Decimal("250000"), Decimal("0"))}
+    terms = {
+        "A": SymbolTerms((TickBand(Decimal(0), Decimal("0.05")),), Decimal("250000"), Decimal("0"))
+    }
     job = SandboxJob(
         code=TICK_MOMENTUM,
         params=TICK_PARAMS,
         streams={"A": frozenset({"tick", "book"})},
         max_position=1,
         terms=terms,
+        contracts={"A": FUTURE},
         events=TICK_FEED,
     )
 
     reply = asyncio.run(run_in_container(job, sandbox_image, wall_seconds=8.0))
 
     assert reply.status == "ok", reply
-    report = simulate_events(TICK_FEED, reply.outputs, terms)
+    report = simulate_events(TICK_FEED, reply.outputs, terms, job.contracts)
     # 09:02:00에 산다고 정해 다음 체결(09:03:00 100.00)에서 100.05에 산다. 09:04:00에 숏으로 정해
     # 다음 체결(09:04:30 98.50)에서 98.45에 판다(청산 1 + 숏 진입 1).
     assert [(t.side, t.entry_price, t.exit_price, t.pnl) for t in report.trades] == [
@@ -540,7 +551,9 @@ SCALE_FEED: list[MarketEvent] = [
 
 @pytest.mark.docker
 def test_scale_in_example_fills_limit_orders_in_the_real_container(sandbox_image: str) -> None:
-    terms = {"A": SymbolTerms(Decimal("0.05"), Decimal("250000"), Decimal("0"))}
+    terms = {
+        "A": SymbolTerms((TickBand(Decimal(0), Decimal("0.05")),), Decimal("250000"), Decimal("0"))
+    }
     params: dict[str, JsonValue] = {"window": 3, "step": "0.01", "max_steps": 3, "tick": "0.05"}
     job = SandboxJob(
         code=SCALE_IN_LIMIT,
@@ -548,6 +561,7 @@ def test_scale_in_example_fills_limit_orders_in_the_real_container(sandbox_image
         streams={"A": frozenset({"minute"})},
         max_position=3,
         terms=terms,
+        contracts={"A": FUTURE},
         events=SCALE_FEED,
     )
 
@@ -555,7 +569,7 @@ def test_scale_in_example_fills_limit_orders_in_the_real_container(sandbox_image
 
     assert reply.status == "ok", reply
     # 체결 계산을 다시 돌리며 체결과 포지션을 모은다(simulate_events와 같은 순서).
-    sim = Simulator(terms)
+    sim = Simulator(terms, job.contracts)
     fills: list[tuple[str, int, Decimal]] = []
     held: list[int] = []
     outputs = iter(reply.outputs)

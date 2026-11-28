@@ -9,8 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 
-from nh_mcp.domain import AccountState, Contract, ContractKind, UserId
-from nh_mcp.guard.risk import OPTION_KINDS
+from nh_mcp.domain import OPTION_KINDS, AccountState, Contract, ContractKind, UserId
 from nh_mcp.markets.domestic import DomesticMarket
 from nh_mcp.markets.domestic_master import MasterUnavailable
 from nh_mcp.services.queries import call_nh

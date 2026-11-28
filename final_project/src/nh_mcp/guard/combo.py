@@ -6,6 +6,7 @@
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
 from nh_mcp.domain import (
+    OPTION_KINDS,
     ComboPlan,
     ComboRequest,
     Contract,
@@ -13,16 +14,10 @@ from nh_mcp.domain import (
     MaxLoss,
     RiskLimits,
     Side,
-    Structure,
     Unbounded,
+    classify,
 )
-from nh_mcp.guard.risk import (
-    LIMITS_NOT_SET,
-    OPTION_KINDS,
-    OPTION_SELL_OFF,
-    OPTIONS_OFF,
-    Block,
-)
+from nh_mcp.guard.risk import LIMITS_NOT_SET, OPTION_SELL_OFF, OPTIONS_OFF, Block
 
 COMBO_UNSUPPORTED = "combo_unsupported"
 COMBO_LOSS_LIMIT = "combo_loss_limit"
@@ -30,61 +25,27 @@ COMBO_LOSS_LIMIT = "combo_loss_limit"
 # 순가격 허용 폭의 단위(포인트).
 SLIPPAGE_STEP = Decimal("0.01")
 
-# 콜 하나·풋 하나를 같은 방향으로: (방향, 행사가가 같은가) -> 구조.
-_CALL_AND_PUT: dict[tuple[Side, bool], Structure] = {
-    ("buy", True): "long_straddle",
-    ("buy", False): "long_strangle",
-    ("sell", True): "short_straddle",
-    ("sell", False): "short_strangle",
-}
-
 
 def _sign(side: Side) -> int:
     return 1 if side == "buy" else -1
 
 
 def _well_formed(request: ComboRequest, contracts: tuple[Contract, Contract]) -> bool:
-    """수량·가격·허용 폭이 맞고, 두 다리가 같은 품목·만기의 서로 다른 옵션이다."""
+    """수량·가격·허용 폭이 맞고, 종목이 다리마다 그 다리의 종목이고, 두 다리가 서로 다른 종목이다.
+
+    두 종목이 같은 계열의 옵션인지와 구조는 `domain.classify`가 본다.
+    """
     first, second = contracts
     return (
         request.quantity >= 1
         and request.slippage >= 0
         and request.slippage % SLIPPAGE_STEP == 0
         and all(
-            leg.price > 0
-            and c.symbol == leg.symbol
-            and c.market == request.market
-            and c.kind in OPTION_KINDS
+            leg.price > 0 and c.symbol == leg.symbol and c.market == request.market
             for leg, c in zip(request.legs, contracts, strict=True)
         )
         and first.symbol != second.symbol
-        and first.underlying == second.underlying
-        and first.expiry == second.expiry
-        and first.multiplier == second.multiplier
     )
-
-
-def classify(request: ComboRequest, contracts: tuple[Contract, Contract]) -> Structure | None:
-    """다리에서 구조를 읽는다. contracts는 legs와 같은 순서의 종목이다. 표에 없으면 None.
-
-    수직 스프레드의 매수형·매도형은 가격이 아니라 행사가로 가른다. 콜은 낮은 행사가를, 풋은 높은
-    행사가를 사면 매수형이다.
-    """
-    if not _well_formed(request, contracts):
-        return None
-    (a, b), (ca, cb) = request.legs, contracts
-    ka, kb = ca.strike, cb.strike
-    if ka is None or kb is None:
-        return None
-    if ca.kind == cb.kind:
-        if a.side == b.side or ka == kb:
-            return None
-        bought, sold = (ka, kb) if a.side == "buy" else (kb, ka)
-        debit = bought < sold if ca.kind == "call" else bought > sold
-        return "debit_vertical" if debit else "credit_vertical"
-    if a.side != b.side:
-        return None
-    return _CALL_AND_PUT[a.side, ka == kb]
 
 
 def _option(contract: Contract) -> tuple[bool, Decimal]:
@@ -122,8 +83,12 @@ def max_loss(
 
 
 def plan(request: ComboRequest, contracts: tuple[Contract, Contract]) -> ComboPlan | None:
-    """묶음 계획. 구조가 표에 없으면 None(`combo_unsupported`)."""
-    structure = classify(request, contracts)
+    """묶음 계획. contracts는 legs와 같은 순서의 종목이다. 요청이 맞지 않거나 구조가 표에 없으면
+    None(`combo_unsupported`)."""
+    if not _well_formed(request, contracts):
+        return None
+    (a, b), (ca, cb) = request.legs, contracts
+    structure = classify((a.side, b.side), (ca.info(), cb.info()))
     if structure is None:
         return None
     net = sum((_sign(leg.side) * leg.price for leg in request.legs), Decimal(0))

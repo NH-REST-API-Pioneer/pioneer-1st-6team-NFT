@@ -10,9 +10,9 @@ from decimal import Decimal
 
 from nh_mcp.domain import (
     KST,
+    OPTION_KINDS,
     ComboContext,
     Contract,
-    ContractKind,
     InstrumentRules,
     OptionBook,
     OptionLimits,
@@ -45,8 +45,6 @@ OPTION_POSITION_LIMIT = "option_position_limit"
 PREMIUM_LIMIT = "premium_limit"
 OPTION_UNCOVER = "option_uncover"
 COMBO_UNCOVERED = "combo_uncovered"
-
-OPTION_KINDS: frozenset[ContractKind] = frozenset({"call", "put"})
 
 # 보유도 미체결 매도도 없는 계열.
 NO_SERIES = SeriesCount(0, 0, 0, 0)

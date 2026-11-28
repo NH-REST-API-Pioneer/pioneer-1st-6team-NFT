@@ -384,8 +384,12 @@ class StrategyService:
     # ---- 미리보기 --------------------------------------------------------------
 
     async def preview(self, user_id: UserId, request: StrategyRequest) -> StrategyPreview:
-        """검사를 통과하면 승인 범위 전체를 담은 확인 토큰을 발급한다. 전략은 켜지 않는다."""
-        key = run_key(request.code, request.params, request.streams, request.model)
+        """검사를 통과하면 승인 범위 전체를 담은 확인 토큰을 발급한다. 전략은 켜지 않는다.
+
+        옵션 종목 묶음은 M7b 전까지 받지 않는다. 키의 옵션 칸이 None이라 옵션으로 돌린 백테스트는
+        근거가 되지 못한다.
+        """
+        key = run_key(request.code, request.params, request.streams, request.model, None)
         detail: dict[str, JsonValue] = {
             "streams": streams_data(request.streams),
             "code_hash": key.code_hash,
@@ -527,6 +531,7 @@ class StrategyService:
             approved.code_hash,
             params_key(approved.params),
             approved.model_hash,
+            None,
         )
         code = backtests.code_for(self._conn, user_id, key)
         if code is None or code_hash(code) != approved.code_hash:

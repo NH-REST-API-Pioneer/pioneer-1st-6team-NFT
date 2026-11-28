@@ -18,13 +18,25 @@ from typing import Any, cast
 
 import httpx2
 import pytest
-from fakes import SETTINGS, T0, FakeNH, FakeSandbox, World, answering, scripted
+from fakes import (
+    SETTINGS,
+    T0,
+    FakeNH,
+    FakeSandbox,
+    World,
+    answering,
+    by_bar,
+    options_on,
+    scripted,
+)
 
 from nh_mcp.domain import (
     KST,
     BarEvent,
     Candle,
     ModelHash,
+    OptionKind,
+    OptionSet,
     Output,
     SandboxJob,
     Stream,
@@ -35,6 +47,7 @@ from nh_mcp.domain import (
 from nh_mcp.markets.domestic import CHART_DAILY, CHART_MINUTE, CHART_PAGE_ROWS, DomesticMarket
 from nh_mcp.markets.domestic_master import DomesticMaster
 from nh_mcp.markets.domestic_products import PRODUCT_DETAIL, DomesticProducts
+from nh_mcp.markets.options import DomesticOptions
 from nh_mcp.nh.client import Credentials
 from nh_mcp.sandbox import executor
 from nh_mcp.sandbox.client import SandboxClient
@@ -43,11 +56,14 @@ from nh_mcp.services.backtest import (
     MAX_BARS,
     MAX_CODE_BYTES,
     MAX_EVENTS,
+    MAX_OPTIONS,
     MAX_PARAMS_BYTES,
     MAX_SYMBOLS,
     MAX_TICK_EVENTS,
     MIXED,
     NO_MODEL,
+    OPTION_BACKTEST_OFF,
+    OPTIONS_WITH_TICKS,
     PER_USER,
     BacktestRequest,
     BacktestService,
@@ -59,13 +75,18 @@ from nh_mcp.services.backtest import (
     coverage_data,
     params_key,
     report_data,
+    run_key,
     streams_key,
 )
+from nh_mcp.services.options import OptionService
+from nh_mcp.services.orders import RiskBlocked
 from nh_mcp.services.queries import KeyMissing, QueryService, UnknownSymbol
 from nh_mcp.store import ticks, users
 from nh_mcp.store.ticks import LEVELS, Block, Row, Sub
 
 RECORDED = Path(__file__).resolve().parents[1] / "fixtures" / "nh" / "domestic"
+# 같은 날 받은 코스피200 옵션 마스터 견본(2026-12물 콜·풋 94개씩, 다른 만기, 위클리, 미니).
+OPTION_MASTER = Path(__file__).resolve().parents[1] / "fixtures" / "master" / "kospi200_options.mst"
 SYMBOL = "A016C000"  # 코스피200 F 202612: 틱 0.05(product-detail), 승수 250000(마스터)
 MINI = "A056C000"  # 미니코스피 F 202612: 틱 0.02, 승수 50000
 SPREAD = "D016C73S"  # 코스피200 스프레드
@@ -221,6 +242,7 @@ class Lab:
         self.world = World(
             nh=httpx2.MockTransport(self.chart), sandbox=self.sandbox, data_dir=data_dir
         )
+        self.world.master.extra["fut_opt"] = OPTION_MASTER.read_text(encoding="utf-8")
         self.conn: sqlite3.Connection = self.world.conn
         clock = self.world.clock
         self.user: UserId = users.get_or_create(self.conn, "g-admin", "admin@example.com", T0)
@@ -241,6 +263,7 @@ class Lab:
             DomesticProducts(self.world.pool, clock),
             self.world.models,
             lambda: self.ticks,
+            OptionService(self.conn, clock, DomesticOptions(self.world.pool, master, clock)),
         )
         self.service = BacktestService(self.conn, clock, sources, client)
 
@@ -335,7 +358,19 @@ def test_feeds_bars_and_computes_report() -> None:
         "params": PARAMS,
         "streams": {SYMBOL: ["day"]},
         "max_position": 1,
-        "terms": {SYMBOL: {"tick": "0.05", "multiplier": "250000", "fee_per_fill": "1000"}},
+        "terms": {
+            SYMBOL: {"ticks": [["0", "0.05"]], "multiplier": "250000", "fee_per_fill": "1000"}
+        },
+        # 마스터의 기초자산 이름 그대로다(코스피200 선물은 "KOSPI").
+        "contracts": {
+            SYMBOL: {
+                "kind": "future",
+                "expiry": "2026-12-10",
+                "strike": None,
+                "multiplier": "250000",
+                "underlying": "KOSPI",
+            }
+        },
         "events": [event_to_wire(BarEvent(SYMBOL, "day", c)) for c in candles],
         "model": None,
     }
@@ -356,7 +391,9 @@ def test_max_position_and_fee_reach_the_fill_terms() -> None:
 
     [job] = lab.sandbox.jobs
     assert job["max_position"] == 3
-    assert job["terms"] == {SYMBOL: {"tick": "0.05", "multiplier": "250000", "fee_per_fill": "0"}}
+    assert job["terms"] == {
+        SYMBOL: {"ticks": [["0", "0.05"]], "multiplier": "250000", "fee_per_fill": "0"}
+    }
     # 수량 3, 수수료 0: 두 거래의 틱 차이 (1.90 - 1.60)에 승수 250000, 3계약
     totals = amounts(cast(dict[str, Any], report_data(outcome.report)["totals"]))
     assert (totals["net_pnl"], totals["fees"], totals["fills"]) == (Decimal("225000"), 0, 4)
@@ -371,8 +408,8 @@ def test_each_symbol_gets_its_own_tick_and_multiplier() -> None:
     [job] = lab.sandbox.jobs
     assert job["streams"] == {SYMBOL: ["day"], MINI: ["day"]}
     assert job["terms"] == {
-        SYMBOL: {"tick": "0.05", "multiplier": "250000", "fee_per_fill": "1000"},
-        MINI: {"tick": "0.02", "multiplier": "50000", "fee_per_fill": "1000"},
+        SYMBOL: {"ticks": [["0", "0.05"]], "multiplier": "250000", "fee_per_fill": "1000"},
+        MINI: {"ticks": [["0", "0.02"]], "multiplier": "50000", "fee_per_fill": "1000"},
     }
 
 
@@ -1431,3 +1468,363 @@ def test_a_hand_computed_tick_backtest_through_the_service() -> None:
         "2026-11-25T01:00:00.000000+00:00",
         "2026-11-25T01:00:06.000000+00:00",
     )
+
+
+# ---- 옵션 종목 묶음(M7a) ---------------------------------------------------------
+
+EXPIRY = date(2026, 12, 10)
+DECEMBER = "20261210"
+BOTH: frozenset[OptionKind] = frozenset({"call", "put"})
+
+
+def option_row(series: str, underlying: str, expiry: str, strike: str, kind: str = "3") -> str:
+    """마스터 견본의 B016C752 행에서 종류(3 콜, 4 풋)·기초자산·만기·종목코드·행사가만 바꾼 행."""
+    template = next(
+        line
+        for line in OPTION_MASTER.read_text(encoding="utf-8").splitlines()
+        if line.split(";")[8] == "B016C752"
+    )
+    cells = template.split(";")
+    cells[2], cells[3], cells[4], cells[8], cells[14] = kind, underlying, expiry, series, strike
+    return ";".join(cells)
+
+
+def option_lab(*rows: str, switch: bool = True) -> Lab:
+    """마스터에 rows를 더하고 lab.user의 "옵션"을 켠다(switch가 참일 때)."""
+    lab = Lab()
+    lab.world.master.extra["fut_opt"] += "".join(f"{row}\n" for row in rows)
+    if switch:
+        options_on(lab.conn, lab.user)
+    return lab
+
+
+def with_options(
+    low: str, high: str, kinds: frozenset[OptionKind] = BOTH, **changes: object
+) -> BacktestRequest:
+    options = OptionSet(EXPIRY, (Decimal(low), Decimal(high)), kinds)
+    return replace(REQUEST, options=options, **changes)
+
+
+def picked(lab: Lab) -> list[str]:
+    """실행기에 간 흐름 가운데 옵션 종목(종목코드 순)."""
+    [job] = lab.sandbox.jobs
+    return [s for s in cast(dict[str, list[str]], job["streams"]) if s != SYMBOL]
+
+
+def test_option_set_joins_the_run_as_minute_streams_with_their_contracts() -> None:
+    """범위(두 끝 포함)의 2026-12물 콜·풋이 1분봉 흐름으로 들어가고, 선언한 모든 종목에 종목 정보가
+    간다. 봉이 하나도 없는 옵션도 막지 않는다(거래가 없는 날이 흔하다)."""
+    lab = option_lab()
+    lab.bars_for(CHART_MINUTE, "B016C752", [minute_row(kst(3, 9, 1), "4.10")])
+
+    outcome = asyncio.run(lab.service.run(lab.user, with_options("750", "755")))
+
+    [job] = lab.sandbox.jobs
+    options = ["B016C750", "B016C752", "B016C755", "C016C750", "C016C752", "C016C755"]
+    assert job["streams"] == {SYMBOL: ["day"]} | {s: ["minute"] for s in options}
+    contracts = cast(dict[str, dict[str, Any]], job["contracts"])
+    assert set(contracts) == {SYMBOL, *options}
+    assert contracts["B016C752"] == {
+        "kind": "call",
+        "expiry": "2026-12-10",
+        "strike": "752.5",
+        "multiplier": "250000",
+        "underlying": "KOSPI",
+    }
+    assert contracts["C016C750"]["kind"] == "put"
+    assert contracts["C016C750"]["strike"] == "750"
+    assert contracts[SYMBOL]["kind"] == "future"
+    assert contracts[SYMBOL]["strike"] is None
+    # 옵션은 가격대별 틱(10 미만 0.01, 10 이상 0.05)이다.
+    terms = cast(dict[str, dict[str, Any]], job["terms"])
+    assert terms["C016C755"]["ticks"] == [["0", "0.01"], ["10", "0.05"]]
+    assert (SYMBOL, "day", "2026-11-02T00:00:00+09:00") in lab.sent()
+    assert ("B016C752", "minute", "2026-11-03T09:01:00+09:00") in lab.sent()
+    assert outcome.feed.coverage[("B016C750", "minute")].events == 0
+    # 기록의 흐름은 요청한 그대로(선물만)이고, 옵션은 고른 종목이 아니라 범위를 남긴다.
+    [run] = lab.runs()
+    assert run["status"] == "ok"
+    assert run["streams"] == streams_key(DAY)
+    assert (
+        run["options"] == '{"expiry":"2026-12-10","kinds":["call","put"],"strikes":["750","755"]}'
+    )
+
+
+def test_kinds_pick_only_calls_or_only_puts() -> None:
+    lab = option_lab()
+
+    asyncio.run(lab.service.run(lab.user, with_options("750", "755", frozenset({"put"}))))
+
+    assert picked(lab) == ["C016C750", "C016C752", "C016C755"]
+
+
+def test_weekly_mini_other_expiry_and_out_of_range_are_left_out() -> None:
+    """같은 만기·범위의 위클리(WKI)·미니(MKOSPI), 같은 행사가의 다른 만기, 범위 밖은 빠진다."""
+    lab = option_lab(
+        option_row("B09FC752", "WKI", DECEMBER, "752.50"),
+        option_row("B056C752", "MKOSPI", DECEMBER, "752.50"),
+        option_row("B0171752", "KOSPI", "20270114", "752.50"),
+    )
+
+    asyncio.run(lab.service.run(lab.user, with_options("750", "755", frozenset({"call"}))))
+
+    # 747.5와 757.5는 범위 밖이다.
+    assert picked(lab) == ["B016C750", "B016C752", "B016C755"]
+
+
+def test_twenty_options_run_and_twenty_one_are_refused_before_nh() -> None:
+    """740~762.5 콜·풋은 20개다. 같은 범위에 콜 하나를 더 상장하면 21개라 좁히라고 막는다."""
+    lab = option_lab()
+    asyncio.run(lab.service.run(lab.user, with_options("740", "762.5")))
+    assert len(picked(lab)) == MAX_OPTIONS == 20
+
+    crowded = option_lab(option_row("B016C741", "KOSPI", DECEMBER, "741.00"))
+    with pytest.raises(StrategyInvalid) as caught:
+        asyncio.run(crowded.service.run(crowded.user, with_options("740", "762.5")))
+
+    assert "21개" in caught.value.message and "좁히" in caught.value.message
+    assert crowded.nh.requests == []
+    assert crowded.sandbox.jobs == []
+    assert crowded.runs() == []
+
+
+def test_an_option_also_in_streams_is_refused_and_named() -> None:
+    lab = option_lab()
+    request = with_options("750", "755", streams=streams(A016C000=["day"], B016C752=["minute"]))
+
+    with pytest.raises(StrategyInvalid) as caught:
+        asyncio.run(lab.service.run(lab.user, request))
+
+    assert "B016C752" in caught.value.message and "data.options" in caught.value.message
+    assert lab.nh.requests == []
+    assert lab.sandbox.jobs == []
+
+
+def test_options_with_a_tick_run_are_refused() -> None:
+    lab = option_lab()
+    request = with_options("750", "755", streams=streams(A016C000=["tick"]))
+
+    with pytest.raises(StrategyInvalid) as caught:
+        asyncio.run(lab.service.run(lab.user, request))
+
+    assert caught.value.message == OPTIONS_WITH_TICKS
+    assert lab.nh.requests == []
+
+
+def test_a_period_past_the_expiry_is_refused() -> None:
+    lab = option_lab()
+    request = with_options("750", "755", period=(date(2026, 11, 2), date(2026, 12, 11)))
+
+    with pytest.raises(StrategyInvalid) as caught:
+        asyncio.run(lab.service.run(lab.user, request))
+
+    assert "2026-12-10" in caught.value.message
+    assert lab.nh.requests == []
+    # 만기일까지는 된다.
+    asyncio.run(lab.service.run(lab.user, replace(request, period=(date(2026, 11, 2), EXPIRY))))
+    assert len(lab.sandbox.jobs) == 1
+
+
+def test_options_need_the_options_switch_before_anything_is_fetched() -> None:
+    """ "옵션"을 켜지 않은 사용자는 options_off. 마스터도 NH도 부르지 않고 기록도 남기지 않는다."""
+    lab = option_lab(switch=False)
+
+    with pytest.raises(RiskBlocked) as caught:
+        asyncio.run(lab.service.run(lab.user, with_options("750", "755")))
+
+    assert (caught.value.rule, caught.value.message) == ("options_off", OPTION_BACKTEST_OFF)
+    assert lab.world.master.requested == []
+    assert lab.nh.requests == []
+    assert lab.sandbox.jobs == []
+    assert lab.runs() == []
+    # 옵션 없는 백테스트는 그대로 된다.
+    asyncio.run(lab.service.run(lab.user, REQUEST))
+    assert len(lab.sandbox.jobs) == 1
+
+
+@pytest.mark.parametrize(
+    ("expiry", "low", "high", "said"),
+    [
+        (date(2026, 12, 3), "600", "610", "get_option_chain 결과의 expiries"),  # 위클리 만기
+        (date(2026, 12, 17), "750", "755", "get_option_chain 결과의 expiries"),  # 만기 아님
+        (EXPIRY, "600", "610", "범위를 고쳐"),  # 그 만기에 그 행사가가 없다(미니 605만 있다)
+    ],
+)
+def test_no_monthly_option_in_the_range_is_refused(
+    expiry: date, low: str, high: str, said: str
+) -> None:
+    lab = option_lab()
+    request = replace(REQUEST, options=OptionSet(expiry, (Decimal(low), Decimal(high)), BOTH))
+
+    with pytest.raises(StrategyInvalid) as caught:
+        asyncio.run(lab.service.run(lab.user, request))
+
+    assert said in caught.value.message
+    assert lab.nh.requests == []
+
+
+def test_run_key_holds_the_option_range_not_the_symbols() -> None:
+    def key(options: OptionSet | None) -> str | None:
+        return run_key(CODE, PARAMS, DAY, None, options).options
+
+    december = OptionSet(EXPIRY, (Decimal("745"), Decimal("770")), BOTH)
+    others = [
+        None,
+        december,
+        replace(december, expiry=date(2027, 1, 14)),
+        replace(december, strikes=(Decimal("745"), Decimal("767.5"))),
+        replace(december, kinds=frozenset({"call"})),
+    ]
+    assert len({key(o) for o in others}) == len(others)
+    assert key(None) is None
+    assert key(december) == '{"expiry":"2026-12-10","kinds":["call","put"],"strikes":["745","770"]}'
+    # 같은 범위를 다르게 써도 같다.
+    spelled = OptionSet(EXPIRY, (Decimal("745.0"), Decimal("770.00")), frozenset({"put", "call"}))
+    assert key(spelled) == key(december)
+    # 나머지 칸은 옵션과 상관없이 같다.
+    assert replace(run_key(CODE, PARAMS, DAY, None, december), options=None) == run_key(
+        CODE, PARAMS, DAY, None, None
+    )
+
+
+# ---- 옵션 체결과 결과(M7a) -------------------------------------------------------
+
+CALLS: frozenset[OptionKind] = frozenset({"call"})
+C750, C752, C755 = "B016C750", "B016C752", "B016C755"
+
+
+def stamp(at: datetime) -> str:
+    return at.isoformat(timespec="seconds")
+
+
+def test_an_option_run_reports_no_price_combos_and_option_coverage() -> None:
+    """750·752.5·755 콜을 고른다. 752.5 콜은 봉이 없다. 손 계산(승수 250000, 체결 1건·1계약 1000원):
+
+    - 11-02 선물 일봉에서 낸 752.5 콜 시장가 매수는 11-03 0시 판단이라 창(0:00~0:05)에 봉이 없다
+      → no_price 1건.
+    - 11-03 09:01 봉에서 낸 묶음(750 콜 4.00 매수 · 755 콜 2.00 매도, 매수형 콜 수직)은 750 콜
+      09:02 봉(3.95)과 755 콜 09:03 봉(2.05)이 각각 넘어서 둘 다 지정가에 체결된다.
+    - 750 콜 평가는 09:05 봉 종가 4.20: (4.20 - 4.00) * 250000 = 50000. 755 콜 매도 평가는 09:03 봉
+      종가 2.05: (2.05 - 2.00) * -250000 = -12500.
+    - 마지막 일봉(11-06)에서 낸 늘리는 묶음은 체결할 봉이 없어 걸린 채 끝난다.
+    """
+    lab = option_lab()
+    lab.bars_for(
+        CHART_MINUTE,
+        C750,
+        [minute_row(kst(3, 9, m), p) for m, p in ((5, "4.20"), (2, "3.95"), (1, "4.10"))],
+    )
+    lab.bars_for(CHART_MINUTE, C755, [minute_row(kst(3, 9, 3), "2.05")])
+    targets: dict[tuple[str, str, str], Output] = {
+        (SYMBOL, "day", stamp(kst(2, 0, 0))): {C752: Target(1)},
+        (C750, "minute", stamp(kst(3, 9, 1))): {
+            C750: Target(1, Decimal("4.00"), "bull"),
+            C755: Target(-1, Decimal("2.00"), "bull"),
+        },
+        (SYMBOL, "day", stamp(kst(6, 0, 0))): {
+            C750: Target(2, Decimal("4.30"), "more"),
+            C755: Target(-2, Decimal("2.10"), "more"),
+        },
+    }
+    lab.sandbox.reply(by_bar(targets))
+    request = with_options("750", "755", CALLS, max_position=2)
+
+    outcome = asyncio.run(lab.service.run(lab.user, request))
+
+    data = report_data(outcome.report)
+    assert data["no_price"] == {
+        "count": 1,
+        "recent": [
+            {"symbol": C752, "position": 1, "price": None, "decided_at": stamp(kst(3, 0, 0))}
+        ],
+    }
+    assert data["expired_limits"] == 0
+    assert data["combo"] == {"outputs": 2, "filled": 1, "unfilled": 0, "rejected": 0}
+    held = cast(list[dict[str, Any]], data["open_positions"])
+    assert [
+        (h["symbol"], h["side"], h["entry_at"], h["mark_at"], Decimal(h["unrealized_pnl"]))
+        for h in held
+    ] == [
+        (C750, "buy", stamp(kst(3, 9, 2)), stamp(kst(3, 9, 5)), Decimal(50000)),
+        (C755, "sell", stamp(kst(3, 9, 3)), stamp(kst(3, 9, 3)), Decimal(-12500)),
+    ]
+    assert [(h["entry_price"], h["mark_price"]) for h in held] == [
+        ("4.00", "4.20"),
+        ("2.00", "2.05"),
+    ]
+    after = stamp(kst(7, 0, 0))
+    assert data["pending_orders"] == [
+        {"symbol": C750, "position": 2, "price": "4.30", "decided_at": after, "combo": "more"},
+        {"symbol": C755, "position": -2, "price": "2.10", "decided_at": after, "combo": "more"},
+    ]
+    coverage = cast(dict[str, dict[str, Any]], coverage_data(outcome.feed))
+    assert coverage[C750]["minute"] == {
+        "first_bar_at": stamp(kst(3, 9, 1)),
+        "last_bar_at": stamp(kst(3, 9, 5)),
+        "bars": 3,
+        "truncated": False,
+        "days_with_bars": 1,
+    }
+    assert coverage[C752]["minute"] == {
+        "first_bar_at": None,
+        "last_bar_at": None,
+        "bars": 0,
+        "truncated": False,
+        "days_with_bars": 0,
+    }
+    assert coverage[C755]["minute"]["days_with_bars"] == 1
+    # 선물 흐름의 범위에는 days_with_bars가 없다.
+    assert "days_with_bars" not in coverage[SYMBOL]["day"]
+    # 세 종목 모두 봉이 있는 날 하루 평균 10개 미만(봉 0개 포함)이다.
+    assert [w for w in outcome.feed.warnings if "거래가 드문" in w] == [
+        "옵션 종목 3개 가운데 3개가 봉이 있는 날 하루 평균 1분봉 10개 미만입니다(봉이 없는 종목 "
+        "포함). 거래가 드문 종목이 많아 결과를 믿기 어렵습니다. coverage의 bars·days_with_bars와 "
+        "no_price를 보세요."
+    ]
+    # 기록한 결과도 같은 칸이다.
+    [run] = lab.runs()
+    assert json.loads(run["result"])["combo"] == data["combo"]
+
+
+@pytest.mark.parametrize(("bars", "warns"), [(10, False), (9, True)])
+def test_the_sparse_warning_needs_more_than_half_of_the_options_sparse(
+    bars: int, warns: bool
+) -> None:
+    """750·752.5 콜 둘. 752.5 콜은 봉이 없어 드물다. 750 콜이 하루 10개면 절반이라 경고하지 않고,
+    9개면 둘 다 드물어 경고한다."""
+    lab = option_lab()
+    lab.bars_for(
+        CHART_MINUTE, C750, [minute_row(kst(3, 9, m), "4.00") for m in reversed(range(bars))]
+    )
+
+    outcome = asyncio.run(lab.service.run(lab.user, with_options("750", "752.5", CALLS)))
+
+    assert any("거래가 드문" in w for w in outcome.feed.warnings) is warns
+
+
+def test_an_option_that_starts_trading_late_is_not_warned_about() -> None:
+    """옵션은 거래가 없는 날이 흔하다. 늦게 시작한 것은 coverage에 있고 경고하지 않는다."""
+    lab = option_lab()
+    lab.bars_for(
+        CHART_MINUTE, C750, [minute_row(kst(20, 9, m), "4.00") for m in reversed(range(12))]
+    )
+
+    outcome = asyncio.run(lab.service.run(lab.user, with_options("750", "750", CALLS)))
+
+    assert not any(LATE in w for w in outcome.feed.warnings)
+    assert outcome.feed.coverage[(C750, "minute")].first_at == kst(20, 9, 0)
+
+
+def test_a_futures_only_result_keeps_its_shape() -> None:
+    lab = Lab()
+    lab.sandbox.reply(scripted(SIGNALS))
+
+    outcome = asyncio.run(lab.service.run(lab.user, REQUEST))
+
+    assert set(report_data(outcome.report)) == {
+        "totals",
+        "symbols",
+        "trades",
+        "open_positions",
+        "pending_orders",
+    }

@@ -22,6 +22,7 @@ from nh_mcp.config import Settings
 from nh_mcp.domain import (
     KST,
     BarEvent,
+    ContractInfo,
     MarketEvent,
     Output,
     SandboxJob,
@@ -136,13 +137,16 @@ MCP_TOKENS = {
 
 
 def scripted_outputs(
-    events: Sequence[MarketEvent], targets: Sequence[Output], terms: Mapping[str, SymbolTerms]
+    events: Sequence[MarketEvent],
+    targets: Sequence[Output],
+    terms: Mapping[str, SymbolTerms],
+    contracts: Mapping[str, ContractInfo],
 ) -> list[Output]:
     """시장 이벤트마다 정해 둔 출력을 내고 체결 이벤트에는 None을 내는 전략의 출력 목록.
 
     실행기의 대화처럼 체결 계산을 돌려, 체결이 난 자리에 그 체결 이벤트의 출력(None)을 끼운다.
     """
-    sim = Simulator(terms)
+    sim = Simulator(terms, contracts)
     outputs: list[Output] = []
     for event, target in zip(events, targets, strict=True):
         outputs.extend(None for _ in sim.on_market(event))
@@ -169,7 +173,7 @@ def answering(pick: Callable[[SandboxJob], Sequence[Output]]) -> Reply:
     def answer(body: dict[str, object]) -> Mapping[str, object]:
         job = job_from_json(body)
         assert job is not None, body
-        outputs = scripted_outputs(job.events, pick(job), job.terms)
+        outputs = scripted_outputs(job.events, pick(job), job.terms, job.contracts)
         return {
             "status": "ok",
             "outputs": [output_to_wire(o) for o in outputs],

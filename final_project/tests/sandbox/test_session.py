@@ -17,6 +17,7 @@ import httpx2
 import pytest
 
 from nh_mcp.domain import (
+    ContractInfo,
     FillEvent,
     MarketEvent,
     Output,
@@ -145,10 +146,13 @@ def test_session_keeps_state_and_answers_after_idling(sandbox_image: str) -> Non
 
 
 def fed_by_backtest(
-    events: list[MarketEvent], outputs: list[Output], terms: Mapping[str, SymbolTerms]
+    events: list[MarketEvent],
+    outputs: list[Output],
+    terms: Mapping[str, SymbolTerms],
+    contracts: Mapping[str, ContractInfo],
 ) -> list[StrategyEvent]:
     """백테스트가 넣은 순서(만든 체결 이벤트 포함)를 같은 체결 계산으로 다시 만든다."""
-    sim = Simulator(terms)
+    sim = Simulator(terms, contracts)
     answers = iter(outputs)
     fed: list[StrategyEvent] = []
     for event in events:
@@ -183,7 +187,7 @@ def test_session_gives_the_backtest_outputs_for_the_same_events_and_fills(
     """
     backtest = asyncio.run(run_in_container(work, sandbox_image, wall_seconds=20.0))
     assert backtest.status == "ok", backtest
-    fed = fed_by_backtest([*work.events], backtest.outputs, work.terms)
+    fed = fed_by_backtest([*work.events], backtest.outputs, work.terms, work.contracts)
     made = [e for e in fed if isinstance(e, FillEvent)]
     if fills is not None:
         assert len(made) == fills

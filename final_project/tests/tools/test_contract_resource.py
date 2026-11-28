@@ -11,6 +11,7 @@ from fakes import ADMIN, T0, World, auto_run_on
 from fastmcp import Client
 
 from nh_mcp.domain import MAX_MODEL_BYTES
+from nh_mcp.markets.domestic_products import TICK_LADDERS
 from nh_mcp.models.store import MAX_FILES
 from nh_mcp.ops.rate_limit import BACKTEST_BUCKET, LIMITS, WINDOW
 from nh_mcp.realtime.recorder import MAX_SUBSCRIPTIONS
@@ -26,14 +27,17 @@ from nh_mcp.services.backtest import (
     MAX_BARS,
     MAX_CODE_BYTES,
     MAX_EVENTS,
+    MAX_OPTIONS,
     MAX_PARAMS_BYTES,
     MAX_POSITION,
     MAX_SYMBOLS,
     MAX_TICK_EVENTS,
     PER_USER,
+    SPARSE_BARS_PER_DAY,
 )
 from nh_mcp.store import users
 from nh_mcp.store.ticks import RETENTION
+from nh_mcp.strategies.backtest import OPTION_WINDOW
 from nh_mcp.tools.contract import CONTRACT_URI, LIBRARIES, PYTHON
 
 HARNESS = Path(__file__).resolve().parents[2] / "src" / "nh_mcp" / "sandbox" / "harness.py"
@@ -93,7 +97,7 @@ def test_contract_numbers_come_from_the_limits_that_enforce_them(serve: Serve) -
     text = contract(serve)
     mib = 1024 * 1024
     expected = [
-        f"종목 {MAX_SYMBOLS}개까지",
+        f"국내 선물 {MAX_SYMBOLS}개까지",
         f"(최대 {MAX_LEVELS}단계)",
         f"settings.max_position(1~{MAX_POSITION})",
         f"{RETENTION.days}일 보관",
@@ -113,6 +117,9 @@ def test_contract_numbers_come_from_the_limits_that_enforce_them(serve: Serve) -
         f"파일당 {MAX_MODEL_BYTES // mib}MB, 사용자당 {MAX_FILES}개",
         f"PYTHONHASHSEED={fixed('-e', 'PYTHONHASHSEED=')}",
         f"Python {PYTHON}",
+        f"{MAX_OPTIONS}개까지",
+        f"판단 뒤 {OPTION_WINDOW.seconds // 60}분 안에",
+        f"하루 {SPARSE_BARS_PER_DAY}봉 미만",
     ]
     assert [e for e in expected if e not in text] == []
     for name, version in LIBRARIES:
@@ -127,18 +134,49 @@ def test_contract_numbers_come_from_the_limits_that_enforce_them(serve: Serve) -
 
 def test_contract_lists_every_example_and_refusal(serve: Serve) -> None:
     text = contract(serve)
-    for example in ("mean-reversion", "pair-spread", "scale-in-limit", "tick-momentum"):
+    examples = (
+        "mean-reversion",
+        "pair-spread",
+        "scale-in-limit",
+        "tick-momentum",
+        "option-directional",
+        "option-vertical",
+    )
+    for example in examples:
         assert example in text
-    for code in ("INVALID_INPUT", "STRATEGY_FAILED", "TEMPORARILY_UNAVAILABLE"):
+    for code in ("INVALID_INPUT", "RISK_BLOCKED(options_off)", "STRATEGY_FAILED"):
         assert f"- {code}" in text
+    assert "- TEMPORARILY_UNAVAILABLE" in text
     # 서비스가 STRATEGY_FAILED의 error.rule로 내는 사유 전부.
     assert (
         "STRATEGY_FAILED(error.rule): exception, cpu, memory, processes, output, timeout." in text
     )
 
 
+def test_contract_covers_option_backtests(serve: Serve) -> None:
+    text = contract(serve)
+    for needed in (
+        "data.options",
+        "ctx.contracts",
+        '"combo"',
+        "no_price",
+        "expired_limits",
+        "combo.unfilled",
+        "combo.rejected",
+        "M7b",
+        "get_option_chain",
+    ):
+        assert needed in text, needed
+    # 옵션 틱 사다리는 체결 조건이 쓰는 코스피200옵션 사다리와 같다.
+    low, high = TICK_LADDERS["코스피200옵션"]
+    assert f"{high.from_price} 미만 {low.tick}, {high.from_price} 이상 {high.tick}" in text
+    # M7a 전 문구("국내 선물만(옵션·해외 없음)")가 남지 않는다.
+    assert "옵션·해외 없음" not in text
+
+
 def test_contract_stays_short_enough_to_read_before_every_strategy(serve: Serve) -> None:
-    assert len(contract(serve).encode()) <= 7 * 1024
+    # 옵션 절(M7a)을 더해 7KiB에서 10KiB로 늘렸다.
+    assert len(contract(serve).encode()) <= 10 * 1024
 
 
 def test_strategy_tools_point_to_the_contract(serve: Serve) -> None:

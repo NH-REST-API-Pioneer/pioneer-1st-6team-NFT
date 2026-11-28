@@ -38,7 +38,7 @@ from nh_mcp.sandbox.executor import (
 )
 from nh_mcp.sandbox.wire import TOKEN_HEADER, event_to_wire, session_to_json
 
-from .wire import SYMBOL, TERMS, bars
+from .wire import CONTRACTS, SYMBOL, TERMS, bars
 
 TOKEN = "t" * 40
 AUTH = {TOKEN_HEADER: TOKEN}
@@ -50,6 +50,7 @@ SESSION = SessionJob(
     streams={SYMBOL: frozenset({"minute"})},
     max_position=1,
     terms=TERMS,
+    contracts=CONTRACTS,
     expires_at=START + timedelta(days=1),
 )
 BAR = bars(1)[0]
@@ -228,6 +229,8 @@ def bad_open_bodies() -> list[object]:
         {**good, "max_position": True},
         {**good, "streams": {}},
         {**good, "terms": {}},
+        {**good, "contracts": {}},
+        {**good, "contracts": {SYMBOL: {"kind": "future"}}},
         {**good, "model": ""},
         {**good, "model": "!!!!"},
         [good],

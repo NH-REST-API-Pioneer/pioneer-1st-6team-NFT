@@ -3,13 +3,13 @@
 켜다 실패하면 멈춤으로 남는다."""
 
 import asyncio
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
-from nh_mcp.domain import BarEvent, SessionFailed, Target
+from nh_mcp.domain import BarEvent, ContractInfo, SessionFailed, Target
 from nh_mcp.services.runs import StartRefused
 from nh_mcp.store import strategy_runs
 
@@ -28,6 +28,21 @@ def refused(rig: Rig, payload: str | None = None, code: str = CODE) -> StartRefu
 
 def nothing_started(rig: Rig) -> bool:
     return strategy_runs.list_for(rig.conn, rig.user) == [] and rig.sessions.opened == []
+
+
+def test_the_session_gets_the_master_contract_of_each_symbol(tmp_path: Path) -> None:
+    """전략은 켠 뒤에도 백테스트와 같은 ctx.contracts를 본다(마스터의 값, 기초자산 이름 "KOSPI")."""
+    rig = Rig(tmp_path)
+
+    async def scenario() -> None:
+        await rig.runner.start(rig.user, approval(MINUTE, scope()), CODE, None)
+        await rig.runner.shutdown()
+
+    asyncio.run(scenario())
+
+    [job] = rig.sessions.opened
+    future = ContractInfo("future", date(2026, 12, 10), None, Decimal("250000"), "KOSPI")
+    assert job.contracts == {SYMBOL: future}
 
 
 def test_refuses_when_the_account_holds_a_position_in_the_symbol(tmp_path: Path) -> None:

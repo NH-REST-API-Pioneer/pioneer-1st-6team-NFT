@@ -204,7 +204,7 @@ def attach(mcp: FastMCP, wiring: Wiring) -> Parts:
     add_limits_routes(mcp, LimitsPage(login, limit_service))
     # 백테스트는 주문을 내지 않으므로 주문 스위치와 상관없이 붙인다. 급히 멈추려면 실행기를 내린다.
     # 틱 실행은 수신기가 저장한 체결·호가를 읽는다(ticks.db는 수신기가 켜질 때 열린다).
-    sources = Sources(queries, products, models, lambda: recorder.store)
+    sources = Sources(queries, products, models, lambda: recorder.store, options)
     backtests = BacktestService(wiring.conn, wiring.clock, sources, sandbox)
     register_backtest_tools(mcp, ctx, backtests, limiter, models_url)
     if orders is not None and strategies is not None:

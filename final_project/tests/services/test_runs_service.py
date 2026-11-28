@@ -53,7 +53,7 @@ def issued_payload() -> str:
     world = World()
     user = users.get_or_create(world.conn, "g-admin", "admin@example.com", T0)
     limits.put(world.conn, user, "domestic", RiskLimits(Decimal("500000"), 3, 2), T0)
-    key = run_key(CODE, PARAMS, STREAMS, None)
+    key = run_key(CODE, PARAMS, STREAMS, None, None)
     period = (date(2026, 11, 2), date(2026, 11, 30))
     record(world.conn, NewRun(user, key, CODE, "{}", period, None, None, 5, SUCCESS, None), T0)
     master = DomesticMaster(world.clock, transport=httpx2.MockTransport(world.master))
@@ -71,7 +71,7 @@ def test_reads_back_what_preview_strategy_issued() -> None:
 
     assert approved == Approved(
         streams=STREAMS,
-        code_hash=run_key(CODE, PARAMS, STREAMS, None).code_hash,
+        code_hash=run_key(CODE, PARAMS, STREAMS, None, None).code_hash,
         params=PARAMS,
         model_hash=None,
         scope=SCOPE,

@@ -84,13 +84,15 @@ CREATE INDEX IF NOT EXISTS orders_by_user_status ON orders (user_id, status);
 """
 
 # 백테스트 기록 표. 종목·간격 칸(M3)이 흐름(`streams`, 정렬 JSON)과 모델 해시로 바뀌어 옛 DB는
-# `_migrate`가 이 표를 지우고 다시 만든다. model_hash는 모델 파일을 쓰지 않은 실행이면 NULL이다.
+# `_migrate`가 이 표를 지우고 다시 만든다. 옵션 종목 묶음의 범위(`options`, 정렬 JSON, M7a)는
+# 늘어난 칸이다. model_hash는 모델 파일을 쓰지 않은 실행, options는 옵션 없는 실행이면 NULL이다.
 BACKTEST_RUNS = """
 CREATE TABLE IF NOT EXISTS backtest_runs (
     id INTEGER PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users(id),
     market TEXT NOT NULL CHECK (market IN ('domestic', 'overseas')),
     streams TEXT NOT NULL,
+    options TEXT,
     code_hash TEXT NOT NULL,
     model_hash TEXT,
     code TEXT NOT NULL,
@@ -260,6 +262,8 @@ _NEW_SHAPE = {"confirm_tokens": "'combo'", "backtest_runs": "streams"}
 #   그대로 둔다.
 # - risk_limits(M6): 묶음 최대 손실 칸이 없다. NULL이면 묶음 한도가 없는 것이고, 다른 한도는
 #   그대로 둔다.
+# - backtest_runs(M7a): 옵션 범위 칸이 없다. 옛 행은 모두 옵션 없는 실행이라 NULL이 맞고, 그래서
+#   preview_strategy의 근거로 그대로 남는다. 지우고 다시 만드는 표에는 더하지 않는다.
 _NEW_COLUMNS = (
     ("orders", "run_id", "TEXT"),
     ("orders", "combo_id", "TEXT"),
@@ -267,6 +271,7 @@ _NEW_COLUMNS = (
     ("risk_limits", "option_max_position", "INTEGER"),
     ("risk_limits", "option_max_short", "INTEGER"),
     ("risk_limits", "option_max_combo_loss", "TEXT"),
+    ("backtest_runs", "options", "TEXT"),
 )
 
 
@@ -287,7 +292,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
     missing = [
         (name, f"{column} {kind}")
         for name, column, kind in _NEW_COLUMNS
-        if _table_sql(conn, name) is not None and column not in _columns(conn, name)
+        if name not in stale
+        and _table_sql(conn, name) is not None
+        and column not in _columns(conn, name)
     ]
     if not stale and not missing:
         return

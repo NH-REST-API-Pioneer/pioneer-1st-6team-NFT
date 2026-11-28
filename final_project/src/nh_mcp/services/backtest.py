@@ -8,10 +8,14 @@
   넣지 않는다: 실시간에서 1분봉은 그 분이 끝나고 몇 초 뒤에 오고 그사이 다음 분의 틱이 먼저 와서,
   섞으면 백테스트와 실시간의 순서가 같을 수 없다. 빈 구간(끊긴 동안)은 지어내지 않고 결과에 적는다.
 
+옵션 종목 묶음(`data.options`, M7a)이 있으면 서버가 종목 마스터에서 범위에 맞는 코스피200 월물
+옵션을 골라 흐름 `minute`으로 더한다. 고른 종목은 출력할 수 있는 종목이 되고 `ctx.contracts`에
+들어간다. 흐름(`streams`)의 종목은 지금처럼 국내 선물만이다.
+
 전략 코드는 이 프로세스에서 실행하거나 파싱하지 않는다. 해시하고 저장하고 실행기로 넘기기만 한다.
 모델 파일도 열어 보지 않는다. 그 사용자의 파일 바이트를 읽어 실행기로 넘기기만 한다.
-순서: 입력 크기 → 종목(국내 선물만) → 사용자별 자리 → 모델 파일 → 데이터 → 데이터 양 → 틱 크기 →
-실행기 → 성과 → 기록.
+순서: 입력 크기 → "옵션" 기능(옵션 종목 묶음이 있을 때) → 옵션 고르기 → 흐름 종목(국내 선물만) →
+사용자별 자리 → 모델 파일 → 데이터 → 데이터 양 → 틱 크기 → 실행기 → 성과 → 기록.
 성과는 실행기가 돌려준 출력으로 서버가 체결 계산을 다시 돌려 낸다. 실행기의 계산을 믿지 않는다.
 틱 크기를 데이터보다 나중에 본다. 틱 표는 키가 없을 때 None을 돌려주므로, 먼저 보면 키 없음이
 "틱 모름"으로 보이기 때문이다(봉 조회와 틱 실행의 키 확인이 KeyMissing을 낸다).
@@ -22,7 +26,7 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
@@ -35,6 +39,7 @@ from nh_mcp.domain import (
     JsonValue,
     MarketEvent,
     ModelHash,
+    OptionSet,
     SandboxFailure,
     SandboxJob,
     SandboxResult,
@@ -50,6 +55,7 @@ from nh_mcp.models.store import ModelStore
 from nh_mcp.realtime.feed import Recorded, recorded_events
 from nh_mcp.sandbox.client import SandboxBusy, SandboxClient, SandboxDown
 from nh_mcp.sandbox.wire import stream_of
+from nh_mcp.services.options import OptionService
 from nh_mcp.services.queries import KeyMissing, QueryService
 from nh_mcp.services.recording import MAX_LISTED_GAPS, OPEN_GAP
 from nh_mcp.store import backtests, nh_keys, ticks
@@ -57,6 +63,7 @@ from nh_mcp.store.backtests import NewRun, RunKey
 from nh_mcp.strategies.backtest import (
     EventReport,
     Holding,
+    OptionReport,
     PendingOrder,
     Trade,
     decision_time,
@@ -76,6 +83,9 @@ MAX_TICK_EVENTS = 90_000
 # 출력을 다음 이벤트에서 체결하므로 이벤트가 하나뿐이면 체결할 수 없다.
 MIN_EVENTS = 2
 MAX_SYMBOLS = 5
+# 옵션 종목 묶음에서 고르는 종목 수의 상한(M7 설계 11절 3). 근월물 등가격 위아래 다섯 칸
+# 콜·풋(22개)은 조금 좁혀야 들어간다.
+MAX_OPTIONS = 20
 MAX_CODE_BYTES = 65_536
 MAX_PARAMS_BYTES = 4096
 # 한 사용자가 동시에 돌릴 수 있는 백테스트 수. 실행기 전체 한도(3개)는 실행기가 본다.
@@ -83,6 +93,10 @@ PER_USER = 2
 MAX_POSITION = 100
 # 응답과 기록에 싣는 끝난 거래 수(가장 최근 것들). 전체 수는 totals.trades에 있다.
 MAX_LISTED_TRADES = 50
+# 응답과 기록에 싣는, 시세가 없어 버린 옵션 주문 수(가장 최근 것들). 전체 수는 no_price.count.
+MAX_LISTED_NO_PRICE = 50
+# 옵션 종목이 봉이 있는 날 하루 평균 이만큼 안 되면 거래가 드문 종목으로 본다(봉 0개도 든다).
+SPARSE_BARS_PER_DAY = 10
 # 데이터가 모자라 실행기를 부르지 않은 기록의 상태.
 DATA_SHORT = "data_short"
 # 첫 봉이 요청 시작일보다 이만큼 넘게 늦어야 경고한다. 주말·연휴로 늦는 것은 경고하지 않는다.
@@ -94,6 +108,34 @@ NOT_FUTURE = (
 NO_MODEL = (
     "그런 모델 파일이 없습니다. 사용자가 모델 파일 화면(/models)에 올린 파일의 SHA-256을 "
     "strategy.model에 넣어 주세요."
+)
+OPTION_BACKTEST_OFF = (
+    "옵션 묶음이 꺼져 있어 옵션 백테스트(data.options)를 할 수 없습니다. 사용자가 등록 화면의 "
+    "'옵션' 스위치를 켜야 합니다(AI는 켤 수 없습니다)."
+)
+OPTIONS_WITH_TICKS = (
+    'data.options의 옵션 종목은 1분봉("minute")으로만 들어가 "tick"·"book" 흐름과 같이 넣을 수 '
+    '없습니다. streams를 "minute"·"day"로 바꿔 주세요.'
+)
+PAST_EXPIRY = (
+    "data.end가 옵션 만기일({expiry})보다 늦습니다. 만기일이 지나면 그 옵션에는 시세가 없고 "
+    "행사·소멸 손익은 계산하지 않습니다. data.end를 만기일 이전으로 해 주세요."
+)
+NOT_AN_EXPIRY = (
+    "data.options.expiry({expiry})는 종목 마스터의 코스피200 월물 옵션 만기가 아닙니다. "
+    "get_option_chain 결과의 expiries에서 고르세요."
+)
+NONE_IN_RANGE = (
+    "data.options의 범위(만기 {expiry}, 행사가 {low}~{high}, {kinds})에 맞는 코스피200 월물 옵션이 "
+    "없습니다. get_option_chain으로 행사가를 보고 범위를 고쳐 주세요."
+)
+TOO_MANY_OPTIONS = (
+    "data.options의 범위에 맞는 옵션이 {count}개라 {cap}개를 넘습니다. 행사가 범위를 좁히거나 "
+    "kinds를 하나로 줄여 주세요."
+)
+IN_BOTH = (
+    "streams와 data.options에 같은 종목이 있습니다: {symbols}. 옵션 종목은 data.options로만 넣고 "
+    "streams에서 빼 주세요."
 )
 TICK_EXAMPLE = "strategy://examples/tick-momentum"
 MIXED = (
@@ -162,6 +204,8 @@ class BacktestRequest:
     fee_per_fill: Decimal
     # 사용자가 올린 모델 파일의 해시. 없으면 모델 없이 돈다.
     model: ModelHash | None = None
+    # 옵션 종목 묶음의 범위(M7a). 없으면 흐름의 선물만 돈다.
+    options: OptionSet | None = None
 
 
 # 흐름 하나: (종목코드, 흐름).
@@ -172,13 +216,15 @@ type StreamId = tuple[str, Stream]
 class Coverage:
     """흐름 하나에서 전략에 넣은 이벤트 수와 첫·끝 시각(봉은 시작 시각). truncated면 상한 때문에
     앞쪽을 버렸거나 NH에서 기간 앞쪽을 다 받지 못했다. gaps는 기간과 겹치는 빈 구간(체결·호가만,
-    오래된 것부터)이다."""
+    오래된 것부터)이다. days_with_bars는 옵션 종목에만 있고, 넣은 봉이 하나라도 있는 날(KST)
+    수다."""
 
     events: int
     first_at: datetime | None
     last_at: datetime | None
     truncated: bool
     gaps: tuple[ticks.Gap, ...] = ()
+    days_with_bars: int | None = None
 
 
 def event_at(event: MarketEvent) -> datetime:
@@ -196,11 +242,13 @@ def _names(ids: Iterable[StreamId]) -> str:
 
 @dataclass(frozen=True)
 class Feed:
-    """전략에 넣을 시장 이벤트(넣는 순서대로)와 흐름마다 넣은 범위."""
+    """전략에 넣을 시장 이벤트(넣는 순서대로)와 흐름마다 넣은 범위. options는 옵션 종목 묶음에서
+    고른 종목이다."""
 
     events: list[MarketEvent]
     coverage: dict[StreamId, Coverage]
     warnings: list[str]
+    options: frozenset[str] = frozenset()
 
     @property
     def truncated(self) -> bool:
@@ -217,10 +265,13 @@ class Feed:
         """돌릴 만큼 데이터가 있으면 None, 아니면 알려 줄 문장.
 
         상한에 잘려 넣지 못한 흐름은 모자란 것으로 보지 않는다(경고에 적혀 있다). 틱 실행의 일봉은
-        그날 뒤에 이벤트가 있어야 들어가므로 비어도 막지 않는다(경고에 적혀 있다).
+        그날 뒤에 이벤트가 있어야 들어가므로 비어도 막지 않는다(경고에 적혀 있다). 옵션 종목은
+        거래가 없는 날이 흔하므로 봉이 없어도 막지 않는다(그 사실은 coverage에 있다).
         """
         empty: list[StreamId] = [
-            sid for sid, c in sorted(self.coverage.items()) if c.events == 0 and not c.truncated
+            sid
+            for sid, c in sorted(self.coverage.items())
+            if c.events == 0 and not c.truncated and sid[0] not in self.options
         ]
         unrecorded = [sid for sid in empty if sid[1] in TICK_STREAMS]
         if unrecorded:
@@ -273,11 +324,45 @@ def streams_key(streams: Streams) -> str:
     return _canonical(streams_data(streams))
 
 
+def _strike(value: Decimal) -> str:
+    """행사가 문자열. 정규화해서 "745"와 "745.0"이 같게 쓴다."""
+    return format(value.normalize(), "f")
+
+
+def options_data(options: OptionSet) -> dict[str, JsonValue]:
+    """옵션 종목 묶음의 범위를 JSON 값으로. 종류는 이름 순이다."""
+    low, high = options.strikes
+    return {
+        "expiry": options.expiry.isoformat(),
+        "strikes": [_strike(low), _strike(high)],
+        "kinds": [*sorted(options.kinds)],
+    }
+
+
+def options_key(options: OptionSet | None) -> str | None:
+    """옵션 종목 묶음을 비교·저장하는 문자열. 고른 종목이 아니라 범위다. 없으면 None."""
+    return None if options is None else _canonical(options_data(options))
+
+
 def run_key(
-    code: str, params: dict[str, JsonValue], streams: Streams, model: ModelHash | None
+    code: str,
+    params: dict[str, JsonValue],
+    streams: Streams,
+    model: ModelHash | None,
+    options: OptionSet | None,
 ) -> RunKey:
-    """같은 백테스트인지 가르는 값. `preview_strategy`도 이 함수로 맞춘다. 모델이 없으면 None."""
-    return RunKey("domestic", streams_key(streams), code_hash(code), params_key(params), model)
+    """같은 백테스트인지 가르는 값. `preview_strategy`도 이 함수로 맞춘다.
+
+    모델·옵션 종목 묶음이 없으면 그 칸은 None이다.
+    """
+    return RunKey(
+        "domestic",
+        streams_key(streams),
+        code_hash(code),
+        params_key(params),
+        model,
+        options_key(options),
+    )
 
 
 def check_strategy(code: str, params: dict[str, JsonValue]) -> str | None:
@@ -306,6 +391,33 @@ def check_streams(streams: Streams) -> str | None:
     if tick_run(streams) and any("minute" in names for names in streams.values()):
         return MIXED
     return None
+
+
+def check_options(
+    options: OptionSet | None, streams: Streams, period: tuple[date, date]
+) -> str | None:
+    """옵션 종목 묶음을 이 흐름·기간과 같이 돌릴 수 있으면 None, 아니면 알려 줄 문장."""
+    if options is None:
+        return None
+    if tick_run(streams):
+        return OPTIONS_WITH_TICKS
+    if period[1] > options.expiry:
+        return PAST_EXPIRY.format(expiry=options.expiry.isoformat())
+    return None
+
+
+def pick_options(listed: Iterable[Contract], options: OptionSet) -> list[Contract]:
+    """만기가 같은 월물 옵션 가운데 종류가 kinds에 들고 행사가가 범위 안(두 끝 포함)인 것.
+
+    (행사가, 종류) 순이다.
+    """
+    low, high = options.strikes
+    picked = [
+        c
+        for c in listed
+        if c.kind in options.kinds and c.strike is not None and low <= c.strike <= high
+    ]
+    return sorted(picked, key=lambda c: (c.strike, c.kind))
 
 
 def tick_run(streams: Streams) -> bool:
@@ -356,6 +468,23 @@ def _covered(fed: list[datetime], truncated: bool, gaps: tuple[ticks.Gap, ...] =
     return Coverage(len(fed), fed[0] if fed else None, fed[-1] if fed else None, truncated, gaps)
 
 
+def _bar_days(fed: list[datetime]) -> int:
+    return len({at.astimezone(KST).date() for at in fed})
+
+
+def _sparse_note(coverage: Mapping[StreamId, Coverage], options: frozenset[str]) -> str | None:
+    """옵션 종목의 절반 넘게 봉이 있는 날 하루 평균 SPARSE_BARS_PER_DAY개 미만이면 알릴 문장."""
+    counts = [(c.events, c.days_with_bars or 0) for (s, _), c in coverage.items() if s in options]
+    sparse = sum(1 for bars, days in counts if days == 0 or bars < SPARSE_BARS_PER_DAY * days)
+    if sparse * 2 <= len(counts):
+        return None
+    return (
+        f"옵션 종목 {len(counts)}개 가운데 {sparse}개가 봉이 있는 날 하루 평균 1분봉 "
+        f"{SPARSE_BARS_PER_DAY}개 미만입니다(봉이 없는 종목 포함). 거래가 드문 종목이 많아 결과를 "
+        "믿기 어렵습니다. coverage의 bars·days_with_bars와 no_price를 보세요."
+    )
+
+
 def _fetch_note(name: str, series: CandleSeries) -> str | None:
     """NH에서 받은 봉이 상한에 닿았거나 기간 앞쪽을 끝까지 받지 못했으면 알릴 문장."""
     bars = series.candles
@@ -370,10 +499,17 @@ def _fetch_note(name: str, series: CandleSeries) -> str | None:
     return None
 
 
-def build_feed(fetched: Mapping[tuple[str, Interval], CandleSeries], start: date) -> Feed:
+def build_feed(
+    fetched: Mapping[tuple[str, Interval], CandleSeries],
+    start: date,
+    options: frozenset[str] = frozenset(),
+) -> Feed:
     """봉 실행: 받은 봉을 넣는 순서로 섞고, 모두 합쳐 MAX_EVENTS개를 넘으면 가장 최근 것만 남긴다.
 
     NH에서 기간 앞쪽을 다 받지 못한 흐름은 truncated로 두고 경고한다. 봉을 지어내지 않는다.
+    options는 옵션 종목 묶음에서 고른 종목이다. 옵션 종목은 봉이 있는 날 수를 세고, 늦게 시작한
+    것은 경고하지 않는다(거래가 없는 날이 흔하고 coverage에 있다). 대신 거래가 드문 종목이 많으면
+    경고한다.
     """
     every = sorted(
         (
@@ -396,15 +532,23 @@ def build_feed(fetched: Mapping[tuple[str, Interval], CandleSeries], start: date
         name = f"{symbol} {STREAM_NAMES[interval]}"
         note = _fetch_note(name, series)
         truncated = note is not None or len(fed) < len(series.candles)
+        option = symbol in options
+        late = bool(fed) and fed[0].astimezone(KST).date() > start + LATE_START_GRACE
         if note is not None:
             warnings.append(note)
-        elif not truncated and fed and fed[0].astimezone(KST).date() > start + LATE_START_GRACE:
+        elif not truncated and not option and late:
             day = fed[0].astimezone(KST).date().isoformat()
             warnings.append(
                 f"{name}: 요청한 시작일보다 늦은 날부터 데이터가 있습니다(첫 봉 {day})."
             )
-        coverage[(symbol, interval)] = _covered(fed, truncated)
-    return Feed(events, coverage, warnings)
+        covered = _covered(fed, truncated)
+        coverage[(symbol, interval)] = (
+            replace(covered, days_with_bars=_bar_days(fed)) if option else covered
+        )
+    sparse = _sparse_note(coverage, options)
+    if sparse is not None:
+        warnings.append(sparse)
+    return Feed(events, coverage, warnings, options)
 
 
 def place_days(recorded: list[Recorded], days: Mapping[str, CandleSeries]) -> list[MarketEvent]:
@@ -499,7 +643,8 @@ def _trade(t: Trade) -> dict[str, JsonValue]:
 
 
 def _holding(h: Holding) -> dict[str, JsonValue]:
-    return {
+    """옵션 포지션에만 mark_at(평가한 종가가 나온 봉의 시각)이 붙는다."""
+    held: dict[str, JsonValue] = {
         "symbol": h.symbol,
         "side": h.side,
         "quantity": h.quantity,
@@ -510,14 +655,38 @@ def _holding(h: Holding) -> dict[str, JsonValue]:
         "realized_pnl": _amount(h.realized_pnl),
         "fees": _amount(h.fees),
     }
+    if h.mark_at is not None:
+        held["mark_at"] = _stamp(h.mark_at)
+    return held
 
 
 def _pending(p: PendingOrder) -> dict[str, JsonValue]:
-    return {
+    """묶음 다리에만 combo가 붙는다."""
+    order: dict[str, JsonValue] = {
         "symbol": p.symbol,
         "position": p.target,
         "price": None if p.price is None else _amount(p.price),
         "decided_at": _stamp(p.decided_at),
+    }
+    if p.combo is not None:
+        order["combo"] = p.combo
+    return order
+
+
+def _options_data(o: OptionReport) -> dict[str, JsonValue]:
+    """옵션 종목이 있는 실행에만 붙는 결과: 시세가 없어 버린 주문, 버린 지정가, 묶음."""
+    return {
+        "no_price": {
+            "count": len(o.no_price),
+            "recent": [_pending(p) for p in o.no_price[-MAX_LISTED_NO_PRICE:]],
+        },
+        "expired_limits": o.expired_limits,
+        "combo": {
+            "outputs": o.combo.outputs,
+            "filled": o.combo.filled,
+            "unfilled": o.combo.unfilled,
+            "rejected": o.combo.rejected,
+        },
     }
 
 
@@ -526,6 +695,7 @@ def report_data(report: EventReport) -> dict[str, JsonValue]:
 
     net_pnl은 끝난 거래만의 합(수수료를 뺀 값)이다. 끝까지 남은 포지션은 open_positions에 따로
     적고, 그 수수료는 fees에만 들어 있다. pending_orders는 마지막까지 체결되지 않은 주문이다.
+    옵션 종목이 있는 실행에만 no_price·expired_limits·combo가 더해진다(선물 결과의 모양은 그대로).
     """
     totals: dict[str, JsonValue] = {
         "trades": len(report.trades),
@@ -544,13 +714,16 @@ def report_data(report: EventReport) -> dict[str, JsonValue]:
         }
         for s in report.symbols
     }
-    return {
+    data: dict[str, JsonValue] = {
         "totals": totals,
         "symbols": symbols,
         "trades": [_trade(t) for t in report.trades[-MAX_LISTED_TRADES:]],
         "open_positions": [_holding(h) for h in report.open_positions],
         "pending_orders": [_pending(p) for p in report.pending],
     }
+    if report.options is not None:
+        data |= _options_data(report.options)
+    return data
 
 
 def _gaps(gaps: tuple[ticks.Gap, ...]) -> dict[str, JsonValue]:
@@ -569,8 +742,9 @@ def _gaps(gaps: tuple[ticks.Gap, ...]) -> dict[str, JsonValue]:
 def coverage_data(feed: Feed) -> dict[str, JsonValue]:
     """흐름마다 넣은 범위: {종목: {흐름: ...}}.
 
-    봉은 {first_bar_at, last_bar_at, bars, truncated}(봉 시작 시각), 체결·호가는
-    {first_event_at, last_event_at, events, truncated, gaps: {total, recent}}다.
+    봉은 {first_bar_at, last_bar_at, bars, truncated}(봉 시작 시각), 옵션 종목의 봉은 여기에
+    days_with_bars를 더한다. 체결·호가는 {first_event_at, last_event_at, events, truncated,
+    gaps: {total, recent}}다.
     """
     out: dict[str, dict[str, JsonValue]] = {}
     for (symbol, stream), c in sorted(feed.coverage.items()):
@@ -585,14 +759,21 @@ def coverage_data(feed: Feed) -> dict[str, JsonValue]:
                 "gaps": _gaps(c.gaps),
             }
             if stream in TICK_STREAMS
-            else {
-                "first_bar_at": first,
-                "last_bar_at": last,
-                "bars": c.events,
-                "truncated": c.truncated,
-            }
+            else _bar_coverage(first, last, c)
         )
     return dict[str, JsonValue](out)
+
+
+def _bar_coverage(first: str | None, last: str | None, c: Coverage) -> dict[str, JsonValue]:
+    bars: dict[str, JsonValue] = {
+        "first_bar_at": first,
+        "last_bar_at": last,
+        "bars": c.events,
+        "truncated": c.truncated,
+    }
+    if c.days_with_bars is not None:
+        bars["days_with_bars"] = c.days_with_bars
+    return bars
 
 
 def _event_note(result: SandboxResult) -> str:
@@ -624,8 +805,10 @@ def _failure(result: SandboxResult) -> Exception:
             return StrategyInvalid(
                 f"전략 코드의 출력이 계약에 맞지 않습니다{note}. 출력은 None 또는 "
                 '{종목코드: {"position": 정수, "price": "지정가"(생략하면 시장가)}}이고, 종목은 '
-                "streams에 넣은 것만, |position|은 settings.max_position 이하, price는 그 종목 "
-                "틱 단위의 소수 문자열입니다." + _strategy_said(result.detail)
+                "streams에 넣거나 data.options로 고른 것만, |position|은 settings.max_position "
+                "이하, price는 그 종목 그 가격대 틱 단위의 소수 문자열입니다. 옵션 묶음 표시 "
+                '"combo"는 같은 값을 data.options로 고른 종목의 지정가 목표 꼭 둘에만 답니다.'
+                + _strategy_said(result.detail)
             )
         case "exception":
             return StrategyFailed("exception", f"전략 코드가 낸 오류: {result.detail}{note}")
@@ -646,12 +829,23 @@ class _Run:
 @dataclass(frozen=True)
 class Sources:
     """실행기에 넣을 것을 가져오는 곳: NH 봉·종목, 종목 틱 표, 사용자가 올린 모델 파일, 저장한
-    체결·호가(ticks.db는 수신기가 켜질 때 열리므로 쓸 때 꺼낸다)."""
+    체결·호가(ticks.db는 수신기가 켜질 때 열리므로 쓸 때 꺼낸다), "옵션" 기능과 월물 옵션 목록."""
 
     queries: QueryService
     products: DomesticProducts
     models: ModelStore
     tick_store: Callable[[], ticks.TickStore]
+    options: OptionService
+
+
+@dataclass(frozen=True)
+class Declared:
+    """전략에 선언한 종목 전부. streams는 흐름의 선물과 고른 옵션(흐름 `minute`)이고, contracts는 그
+    종목들의 마스터 정보(흐름 종목 다음 고른 옵션), options는 고른 옵션의 종목코드다."""
+
+    streams: Streams
+    contracts: list[Contract]
+    options: frozenset[str]
 
 
 # 저장소의 흐름 이름(체결·호가만).
@@ -700,6 +894,7 @@ class BacktestService:
         self._products = sources.products
         self._models = sources.models
         self._tick_store = sources.tick_store
+        self._options = sources.options
         self._sandbox = sandbox
         self._running: dict[UserId, int] = {}
         # 호출이 취소돼도 도는 실행. 끝날 때까지 참조를 붙들어 가비지 수집을 막는다.
@@ -714,16 +909,19 @@ class BacktestService:
             check_strategy(request.code, request.params)
             or check_streams(request.streams)
             or check_settings(request.max_position, request.fee_per_fill)
+            or check_options(request.options, request.streams, request.period)
         )
         if problem is not None:
             raise StrategyInvalid(problem)
-        contracts = await futures(self._queries, request.streams)
+        declared = await self._declared(user_id, request)
         self._take(user_id)
         handed_off = False
         try:
             model = await self._model(user_id, request.model)
-            feed = await self._feed(user_id, request)
-            key = run_key(request.code, request.params, request.streams, request.model)
+            feed = await self._feed(user_id, request, declared)
+            key = run_key(
+                request.code, request.params, request.streams, request.model, request.options
+            )
             run = _Run(user_id, request, key, feed)
             short = feed.shortage()
             if short is not None:
@@ -732,9 +930,10 @@ class BacktestService:
             job = SandboxJob(
                 code=request.code,
                 params=request.params,
-                streams=request.streams,
+                streams=declared.streams,
                 max_position=request.max_position,
-                terms=await self._terms(user_id, contracts, request.fee_per_fill),
+                terms=await self._terms(user_id, declared.contracts, request.fee_per_fill),
+                contracts={c.symbol: c.info() for c in declared.contracts},
                 events=list[MarketEvent](feed.events),
                 model=model,
             )
@@ -749,6 +948,39 @@ class BacktestService:
         report = await asyncio.shield(task)
         return BacktestOutcome(report=report, code_hash=key.code_hash, feed=feed)
 
+    async def _declared(self, user_id: UserId, request: BacktestRequest) -> Declared:
+        """흐름의 선물과 옵션 종목 묶음에서 고른 옵션. "옵션" 기능은 NH를 부르기 전에 본다."""
+        options, streams = request.options, request.streams
+        picked = [] if options is None else await self._pick(user_id, options, streams)
+        contracts = await futures(self._queries, streams)
+        minute: frozenset[Stream] = frozenset({"minute"})
+        declared = {**streams, **{c.symbol: minute for c in picked}}
+        return Declared(declared, [*contracts, *picked], frozenset(c.symbol for c in picked))
+
+    async def _pick(self, user_id: UserId, options: OptionSet, streams: Streams) -> list[Contract]:
+        """마스터에서 범위에 맞는 코스피200 월물 옵션. 없거나 많거나 흐름과 겹치면 막는다."""
+        self._options.require_options(user_id, OPTION_BACKTEST_OFF)
+        listed = await self._options.monthly(options.expiry)
+        if not listed:
+            raise StrategyInvalid(NOT_AN_EXPIRY.format(expiry=options.expiry.isoformat()))
+        picked = pick_options(listed, options)
+        if not picked:
+            low, high = options.strikes
+            raise StrategyInvalid(
+                NONE_IN_RANGE.format(
+                    expiry=options.expiry.isoformat(),
+                    low=_strike(low),
+                    high=_strike(high),
+                    kinds="·".join(sorted(options.kinds)),
+                )
+            )
+        if len(picked) > MAX_OPTIONS:
+            raise StrategyInvalid(TOO_MANY_OPTIONS.format(count=len(picked), cap=MAX_OPTIONS))
+        both = sorted(c.symbol for c in picked if c.symbol in streams)
+        if both:
+            raise StrategyInvalid(IN_BOTH.format(symbols=", ".join(both)))
+        return picked
+
     async def _model(self, user_id: UserId, sha256: ModelHash | None) -> bytes | None:
         """이 사용자가 올린 모델 파일의 바이트. 없거나 남의 해시면 막는다(모르면 막는다)."""
         if sha256 is None:
@@ -758,10 +990,11 @@ class BacktestService:
             raise StrategyInvalid(NO_MODEL)
         return model
 
-    async def _feed(self, user_id: UserId, request: BacktestRequest) -> Feed:
-        """봉 실행은 NH 봉, 틱 실행은 저장한 체결·호가와 NH 일봉."""
+    async def _feed(self, user_id: UserId, request: BacktestRequest, declared: Declared) -> Feed:
+        """봉 실행은 NH 봉(고른 옵션의 1분봉 포함), 틱 실행은 저장한 체결·호가와 NH 일봉."""
         if not tick_run(request.streams):
-            return build_feed(await self._bars(user_id, request), request.period[0])
+            fetched = await self._bars(user_id, declared.streams, request.period)
+            return build_feed(fetched, request.period[0], declared.options)
         # 체결·호가는 키 없이도 읽히지만 틱 크기는 키로 받는다. 모르는 채로 돌리지 않는다.
         if "domestic" not in nh_keys.registered_markets(self._conn, user_id):
             raise KeyMissing("domestic")
@@ -769,33 +1002,29 @@ class BacktestService:
         recording = await asyncio.to_thread(
             read_recording, self._tick_store(), user_id, request.streams, request.period
         )
-        days = {
-            symbol: series for (symbol, _), series in (await self._bars(user_id, request)).items()
-        }
+        bars = await self._bars(user_id, request.streams, request.period)
+        days = {symbol: series for (symbol, _), series in bars.items()}
         return build_tick_feed(recording, days)
 
     async def _bars(
-        self, user_id: UserId, request: BacktestRequest
+        self, user_id: UserId, streams: Streams, period: tuple[date, date]
     ) -> dict[tuple[str, Interval], CandleSeries]:
         """봉 흐름마다 봉을 받는다(종목코드 순, 간격 순). 흐름마다 가장 최근 MAX_BARS개까지."""
         fetched: dict[tuple[str, Interval], CandleSeries] = {}
-        for symbol, names in sorted(request.streams.items()):
+        for symbol, names in sorted(streams.items()):
             for name in sorted(names):
                 interval = BAR_STREAMS.get(name)
                 if interval is None:
                     continue
                 fetched[(symbol, interval)] = await self._queries.candle_series(
-                    user_id, symbol, interval, request.period, MAX_BARS
+                    user_id, symbol, interval, period, MAX_BARS
                 )
         return fetched
 
     async def _terms(
         self, user_id: UserId, contracts: list[Contract], fee_per_fill: Decimal
     ) -> dict[str, SymbolTerms]:
-        """종목마다 체결 조건: 종목 정보의 틱과 승수, 요청한 수수료. 틱을 모르면 막는다.
-
-        종목은 `futures`를 지난 선물이라 틱 칸은 하나다.
-        """
+        """종목마다 체결 조건: 종목 정보의 가격대별 틱과 승수, 요청한 수수료. 틱을 모르면 막는다."""
         terms: dict[str, SymbolTerms] = {}
         for contract in contracts:
             rules = await self._products.rules_for(user_id, contract)
@@ -803,9 +1032,7 @@ class BacktestService:
                 raise StrategyInvalid(
                     f"{contract.symbol} 종목의 틱 크기를 확인하지 못해 백테스트할 수 없습니다."
                 )
-            terms[contract.symbol] = SymbolTerms(
-                rules.ticks[0].tick, contract.multiplier, fee_per_fill
-            )
+            terms[contract.symbol] = SymbolTerms(rules.ticks, contract.multiplier, fee_per_fill)
         return terms
 
     def _take(self, user_id: UserId) -> None:
@@ -837,7 +1064,7 @@ class BacktestService:
                 self._save(run, result.status, None)
                 raise _failure(result)
             try:
-                report = simulate_events(job.events, result.outputs, job.terms)
+                report = simulate_events(job.events, result.outputs, job.terms, job.contracts)
             except ValueError:
                 # 출력 줄 수가 넣은 이벤트와 맞지 않는다. 실행기의 답을 못 믿으니 기록하지 않는다.
                 raise RunnerUnavailable() from None

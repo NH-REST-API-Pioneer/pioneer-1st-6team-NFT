@@ -9,7 +9,7 @@ import asyncio
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from functools import partial
 from importlib import import_module
@@ -22,6 +22,7 @@ from nh_mcp.domain import (
     BarEvent,
     Candle,
     Clock,
+    ContractInfo,
     FillEvent,
     JsonValue,
     MarketEvent,
@@ -31,6 +32,7 @@ from nh_mcp.domain import (
     SessionJob,
     StrategyEvent,
     SymbolTerms,
+    TickBand,
 )
 from nh_mcp.sandbox.client import SandboxClient, SessionHandle
 from nh_mcp.sandbox.container import ResidentSession, run_in_container
@@ -46,8 +48,12 @@ sandbox_image = import_module("sandbox.conftest").sandbox_image
 leftovers = import_module("sandbox.resident").leftovers
 
 TOKEN = "r" * 40
-TERMS = {SYMBOL: SymbolTerms(Decimal("0.05"), Decimal("250000"), Decimal(0))}
+TERMS = {
+    SYMBOL: SymbolTerms((TickBand(Decimal(0), Decimal("0.05")),), Decimal("250000"), Decimal(0))
+}
 DELAYS = [2, 15, 7, 11, 3, 14, 5, 9]
+# 코스피200 F 202612의 종목 정보(마스터의 기초자산 이름은 "KOSPI").
+CONTRACTS = {SYMBOL: ContractInfo("future", date(2026, 12, 10), None, Decimal("250000"), "KOSPI")}
 
 
 @pytest.fixture(autouse=True)
@@ -128,10 +134,10 @@ class Case:
 def backtested(image: str, case: Case) -> list[tuple[StrategyEvent, Output]]:
     """백테스트 한 번: 넣은 이벤트(체결 계산이 만든 체결 포함)와 줄마다의 출력."""
     events = bars_of(case.candles)
-    job = SandboxJob(case.code, case.params, MINUTE, case.cap, TERMS, events)
+    job = SandboxJob(case.code, case.params, MINUTE, case.cap, TERMS, CONTRACTS, events)
     result = asyncio.run(run_in_container(job, image, wall_seconds=30.0))
     assert result.status == "ok", result
-    sim = Simulator(TERMS)
+    sim = Simulator(TERMS, CONTRACTS)
     answers = iter(result.outputs)
     pairs: list[tuple[StrategyEvent, Output]] = []
     for event in events:

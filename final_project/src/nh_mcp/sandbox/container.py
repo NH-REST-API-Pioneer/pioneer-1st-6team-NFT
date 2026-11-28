@@ -36,6 +36,7 @@ from nh_mcp.domain import (
 from nh_mcp.sandbox.wire import (
     MAX_DETAIL,
     BadOutput,
+    contracts_to_wire,
     event_to_wire,
     output_from_wire,
     preview,
@@ -272,7 +273,12 @@ class _Conversation:
 
     async def start(self, job: SandboxJob | SessionJob) -> _Refusal | None:
         """설정과 모델 파일을 보내고 ready를 기다린다. 하네스가 거절하면 그 사유."""
-        setup = {"code": job.code, "params": job.params, "streams": _streams(job.streams)}
+        setup = {
+            "code": job.code,
+            "params": job.params,
+            "streams": _streams(job.streams),
+            "contracts": contracts_to_wire(job.contracts),
+        }
         await self.send({**setup, "model": job.model is not None})
         if job.model is not None:
             await self.send_model(job.model)
@@ -297,7 +303,7 @@ class _Conversation:
         refused = await self.start(job)
         if refused is not None:
             return failure(refused.reason, self.index, refused.detail)
-        sim = Simulator(job.terms)
+        sim = Simulator(job.terms, job.contracts)
         outputs: list[Output] = []
         for index, event in enumerate(job.events):
             self.index = index

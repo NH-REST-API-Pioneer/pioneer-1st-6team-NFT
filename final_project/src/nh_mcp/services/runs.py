@@ -22,6 +22,7 @@ from nh_mcp.domain import (
     BarEvent,
     BookEvent,
     Candle,
+    ContractInfo,
     JsonValue,
     MarketEvent,
     ModelHash,
@@ -199,10 +200,11 @@ def parse_approval(payload: str) -> Approved | None:
 
 @dataclass(frozen=True)
 class SymbolInfo:
-    """종목 하나의 체결 조건(틱·승수, 수수료는 모름이라 0)과 거래 시간."""
+    """종목 하나의 체결 조건(틱·승수, 수수료는 모름이라 0), 거래 시간, 전략에 보이는 종목 정보."""
 
     terms: SymbolTerms
     session: Session
+    contract: ContractInfo
 
 
 type NHOrderState = Literal["open", "filled", "cancelled", "rejected"]
@@ -243,17 +245,14 @@ class RunMarket:
     async def symbol(self, user_id: UserId, symbol: str) -> SymbolInfo | None:
         """종목 마스터와 품목 정보로 만든 조건. 틱·거래 시간을 모르면 None(켜지 않는다).
 
-        승인은 선물만 받으므로(`futures`) 틱 칸은 하나다.
-
         종목이 없으면 UnknownSymbol, 마스터를 못 받으면 Unavailable.
         """
         contract = await self.queries.contract(symbol)
         rules = await self.products.rules_for(user_id, contract)
         if rules is None:
             return None
-        return SymbolInfo(
-            SymbolTerms(rules.ticks[0].tick, contract.multiplier, Decimal(0)), rules.session
-        )
+        terms = SymbolTerms(rules.ticks, contract.multiplier, Decimal(0))
+        return SymbolInfo(terms, rules.session, contract.info())
 
     async def account(self, user_id: UserId) -> AccountState:
         return await self.queries.account(user_id)

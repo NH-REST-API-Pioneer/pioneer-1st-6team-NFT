@@ -17,7 +17,8 @@ class RunKey:
     """같은 백테스트인지 가르는 값.
 
     `streams`(종목 → 흐름)와 `params`는 정렬한 JSON 문자열이다. 모델 파일을 쓰지 않은 실행이면
-    `model_hash`는 None이고, None끼리만 같다.
+    `model_hash`는 None이고, None끼리만 같다. `options`는 옵션 종목 묶음의 범위(고른 종목 목록이
+    아니다)를 정렬한 JSON 문자열이고, 옵션 없는 실행이면 None이다(None끼리만 같다).
     """
 
     market: Market
@@ -25,6 +26,7 @@ class RunKey:
     code_hash: str
     params: str
     model_hash: str | None
+    options: str | None
 
 
 @dataclass(frozen=True)
@@ -48,14 +50,15 @@ def record(conn: sqlite3.Connection, run: NewRun, now: datetime) -> int:
     key = run.key
     with conn:
         cursor = conn.execute(
-            "INSERT INTO backtest_runs (user_id, market, streams, code_hash, model_hash, code, "
-            "params, settings, requested_start, requested_end, first_bar_at, last_bar_at, "
+            "INSERT INTO backtest_runs (user_id, market, streams, options, code_hash, model_hash, "
+            "code, params, settings, requested_start, requested_end, first_bar_at, last_bar_at, "
             "bar_count, status, result, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run.user_id,
                 key.market,
                 key.streams,
+                key.options,
                 key.code_hash,
                 key.model_hash,
                 run.code,
@@ -76,23 +79,40 @@ def record(conn: sqlite3.Connection, run: NewRun, now: datetime) -> int:
     return cursor.lastrowid
 
 
+# 같은 키의 성공한 기록. `IS`는 NULL끼리도 같다고 본다(모델 없는 실행끼리, 옵션 없는 실행끼리).
+_SAME_KEY = (
+    "user_id = ? AND market = ? AND streams = ? AND options IS ? AND code_hash = ? "
+    "AND params = ? AND model_hash IS ? AND status = ?"
+)
+
+
+def _key_values(
+    user_id: UserId, key: RunKey
+) -> tuple[int, str, str, str | None, str, str, str | None, str]:
+    return (
+        user_id,
+        key.market,
+        key.streams,
+        key.options,
+        key.code_hash,
+        key.params,
+        key.model_hash,
+        SUCCESS,
+    )
+
+
 def has_success(conn: sqlite3.Connection, user_id: UserId, key: RunKey) -> bool:
-    """이 사용자가 같은 흐름·코드·파라미터·모델로 성공한 백테스트가 있는가."""
-    # `IS`는 NULL끼리도 같다고 본다(모델 없는 실행끼리).
+    """이 사용자가 같은 흐름·옵션 범위·코드·파라미터·모델로 성공한 백테스트가 있는가."""
     row = conn.execute(
-        "SELECT 1 FROM backtest_runs WHERE user_id = ? AND market = ? AND streams = ? "
-        "AND code_hash = ? AND params = ? AND model_hash IS ? AND status = ? LIMIT 1",
-        (user_id, key.market, key.streams, key.code_hash, key.params, key.model_hash, SUCCESS),
+        f"SELECT 1 FROM backtest_runs WHERE {_SAME_KEY} LIMIT 1", _key_values(user_id, key)
     ).fetchone()
     return row is not None
 
 
 def code_for(conn: sqlite3.Connection, user_id: UserId, key: RunKey) -> str | None:
-    """이 사용자가 같은 흐름·코드·파라미터·모델로 성공한 백테스트의 코드 원문(가장 최근 것)."""
+    """이 사용자가 같은 키로 성공한 백테스트의 코드 원문(가장 최근 것)."""
     row = conn.execute(
-        "SELECT code FROM backtest_runs WHERE user_id = ? AND market = ? AND streams = ? "
-        "AND code_hash = ? AND params = ? AND model_hash IS ? AND status = ? "
-        "ORDER BY id DESC LIMIT 1",
-        (user_id, key.market, key.streams, key.code_hash, key.params, key.model_hash, SUCCESS),
+        f"SELECT code FROM backtest_runs WHERE {_SAME_KEY} ORDER BY id DESC LIMIT 1",
+        _key_values(user_id, key),
     ).fetchone()
     return None if row is None else str(row[0])

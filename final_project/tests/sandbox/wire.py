@@ -1,13 +1,33 @@
 """격리 테스트가 함께 쓰는 일 만들기. 한 종목 A의 1분봉 실행이다."""
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
-from nh_mcp.domain import KST, BarEvent, Candle, JsonValue, MarketEvent, SandboxJob, SymbolTerms
+from nh_mcp.domain import (
+    KST,
+    BarEvent,
+    Candle,
+    ContractInfo,
+    JsonValue,
+    MarketEvent,
+    SandboxJob,
+    SymbolTerms,
+    TickBand,
+)
 
 SYMBOL = "A"
 TICK = Decimal("0.05")
-TERMS = {SYMBOL: SymbolTerms(TICK, Decimal("250000"), Decimal("0"))}
+TERMS = {SYMBOL: SymbolTerms((TickBand(Decimal(0), TICK),), Decimal("250000"), Decimal("0"))}
+# 코스피200 F 202612와 같은 종목 정보(마스터의 기초자산 이름은 "KOSPI").
+FUTURE = ContractInfo("future", date(2026, 12, 10), None, Decimal("250000"), "KOSPI")
+CONTRACTS = {SYMBOL: FUTURE}
+
+
+def futures(*symbols: str) -> dict[str, ContractInfo]:
+    """종목마다 같은 선물 종목 정보."""
+    return dict.fromkeys(symbols, FUTURE)
+
+
 T0 = datetime(2026, 11, 2, 9, 0, tzinfo=KST)
 
 
@@ -34,5 +54,6 @@ def job(
         streams={SYMBOL: frozenset({"minute"})},
         max_position=max_position,
         terms=TERMS,
+        contracts=CONTRACTS,
         events=bars(3) if events is None else events,
     )

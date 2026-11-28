@@ -16,9 +16,10 @@ from typing import Any, cast
 import httpx2
 import pytest
 from conftest import Serve
-from fakes import ADMIN, T0, FakeNH, World, by_bar, scripted
+from fakes import ADMIN, SETTINGS, T0, FakeNH, World, by_bar, options_on, scripted
 from fastmcp import Client
 
+from nh_mcp.auth.web import KEYS_PATH
 from nh_mcp.domain import KST, Target, UserId
 from nh_mcp.markets.domestic import CHART_DAILY
 from nh_mcp.markets.domestic_products import PRODUCT_DETAIL
@@ -30,21 +31,27 @@ from nh_mcp.store.ticks import Block, Sub
 from nh_mcp.strategies.examples import (
     MEAN_REVERSION,
     MEAN_REVERSION_PARAMS,
+    OPTION_DIRECTIONAL,
+    OPTION_VERTICAL,
     PAIR_SPREAD,
     PAIR_SPREAD_PARAMS,
     SCALE_IN_LIMIT,
     TICK_MOMENTUM,
     TICK_MOMENTUM_PARAMS,
 )
-from nh_mcp.tools.backtest import BAD_MODEL, MODELS_URL_SLOT
+from nh_mcp.tools.backtest import BAD_KINDS, BAD_MODEL, BAD_STRIKES, MODELS_URL_SLOT
 
 RECORDED = Path(__file__).resolve().parents[1] / "fixtures" / "nh" / "domestic"
+OPTION_MASTER = Path(__file__).resolve().parents[1] / "fixtures" / "master" / "kospi200_options.mst"
+KEYS_URL = SETTINGS.public_base_url + KEYS_PATH
 SYMBOL = "A016C000"  # 코스피200 F 202612: 틱 0.05, 승수 250000
 MINI = "A056C000"  # 미니코스피 F 202612: 틱 0.02, 승수 50000
 EXAMPLE_URI = "strategy://examples/mean-reversion"
 PAIR_URI = "strategy://examples/pair-spread"
 TICK_URI = "strategy://examples/tick-momentum"
 SCALE_URI = "strategy://examples/scale-in-limit"
+DIRECTIONAL_URI = "strategy://examples/option-directional"
+VERTICAL_URI = "strategy://examples/option-vertical"
 CODE = "def on_event(event, ctx):\n    return None\n"
 DATA: dict[str, Any] = {"streams": {SYMBOL: ["day"]}, "start": "2026-11-02", "end": "2026-11-30"}
 # 2026-11-02(월)부터 하루씩 (시가, 종가).
@@ -152,6 +159,17 @@ def test_backtest_tool_is_registered_with_orders_off(serve: Serve) -> None:
     ):
         assert needed in tool.description, needed
     assert "{max_" not in tool.description
+    # 옵션 종목 묶음과 종목 정보, 옵션 예제(M7a).
+    for needed in (
+        "data.options",
+        "ctx.contracts",
+        "get_option_chain",
+        "20개",
+        "options_off",
+        DIRECTIONAL_URI,
+        VERTICAL_URI,
+    ):
+        assert needed in tool.description, needed
     # 모델 파일을 쓰는 법과 올리는 화면의 주소(설정의 공개 주소에서 만든 것).
     for needed in ("ctx.model_path", "strategy.model", "http://localhost:8000/models 화면"):
         assert needed in tool.description, needed
@@ -161,7 +179,14 @@ def test_backtest_tool_is_registered_with_orders_off(serve: Serve) -> None:
     schema = tool.input_schema
     assert set(schema["properties"]) == {"strategy", "data", "settings", "market"}
     assert schema["required"] == ["strategy", "data"]
-    assert set(schema["properties"]["data"]["properties"]) == {"streams", "start", "end"}
+    data = schema["properties"]["data"]
+    assert set(data["properties"]) == {"streams", "options", "start", "end"}
+    assert data["required"] == ["streams", "start", "end"]
+    # 옵션 종목 묶음(M7a)도 칸이 정확히 셋이고 모르는 칸은 거절한다.
+    option_range = data["properties"]["options"]
+    assert set(option_range["properties"]) == {"expiry", "strikes", "kinds"}
+    assert option_range["required"] == ["expiry", "strikes", "kinds"]
+    assert option_range["additionalProperties"] is False
     assert set(schema["properties"]["strategy"]["properties"]) == {"code", "params", "model"}
     assert schema["properties"]["strategy"]["required"] == ["code"]
     settings = schema["properties"]["settings"]["anyOf"][0]
@@ -638,26 +663,28 @@ def test_pair_example_runs_with_its_params_on_two_symbols(serve: Serve) -> None:
 def test_example_resources_are_listed(serve: Serve) -> None:
     world = lab()
 
-    async def scenario() -> tuple[list[Any], list[Any], list[Any], list[Any], list[Any]]:
-        async with serve(world.mcp) as url, Client(url, auth="admin-token") as client:
-            return (
-                await client.list_resources(),
-                await client.read_resource(EXAMPLE_URI),
-                await client.read_resource(PAIR_URI),
-                await client.read_resource(TICK_URI),
-                await client.read_resource(SCALE_URI),
-            )
+    sources = {
+        EXAMPLE_URI: MEAN_REVERSION,
+        PAIR_URI: PAIR_SPREAD,
+        TICK_URI: TICK_MOMENTUM,
+        SCALE_URI: SCALE_IN_LIMIT,
+        DIRECTIONAL_URI: OPTION_DIRECTIONAL,
+        VERTICAL_URI: OPTION_VERTICAL,
+    }
 
-    resources, mean, pair, tick, scale = asyncio.run(scenario())
+    async def scenario() -> tuple[list[Any], dict[str, list[Any]]]:
+        async with serve(world.mcp) as url, Client(url, auth="admin-token") as client:
+            read = {uri: await client.read_resource(uri) for uri in sources}
+            return await client.list_resources(), read
+
+    resources, read = asyncio.run(scenario())
 
     listed = {str(r.uri): r for r in resources}
-    uris = (EXAMPLE_URI, PAIR_URI, TICK_URI, SCALE_URI)
-    assert set(uris) <= set(listed)
-    assert {listed[u].mime_type for u in uris} == {"text/x-python"}
-    assert [c.text for c in mean] == [MEAN_REVERSION]
-    assert [c.text for c in pair] == [PAIR_SPREAD]
-    assert [c.text for c in tick] == [TICK_MOMENTUM]
-    assert [c.text for c in scale] == [SCALE_IN_LIMIT]
+    assert set(sources) <= set(listed)
+    assert {listed[u].mime_type for u in sources} == {"text/x-python"}
+    assert {uri: [c.text for c in contents] for uri, contents in read.items()} == {
+        uri: [source] for uri, source in sources.items()
+    }
 
 
 def test_example_resource_needs_an_allowed_login(serve: Serve) -> None:
@@ -711,3 +738,99 @@ def test_uploaded_model_is_sent_and_named_in_the_answer(serve: Serve, tmp_path: 
     assert result["data"]["model_hash"] == sha256
     [job] = world.sandbox.jobs
     assert base64.b64decode(cast(str, job["model"])) == b"trained elsewhere"
+
+
+# ---- 옵션 종목 묶음(data.options, M7a) --------------------------------------------
+
+DECEMBER: dict[str, Any] = {"expiry": "2026-12-10", "strikes": ["750", "755"], "kinds": ["call"]}
+
+
+def option_lab(switch: bool = True) -> Lab:
+    """마스터에 코스피200 옵션 견본을 붙인다. switch면 admin의 "옵션"을 켠다."""
+    built = Lab()
+    built.world.master.extra["fut_opt"] = OPTION_MASTER.read_text(encoding="utf-8")
+    if switch:
+        options_on(built.world.conn, users.get_or_create(built.world.conn, "g-admin", ADMIN, T0))
+    return built
+
+
+def test_an_option_backtest_runs_the_picked_options_through_mcp(serve: Serve) -> None:
+    built = option_lab()
+
+    result = run(serve, built.world, args(data=data(options=DECEMBER)))
+
+    assert result["ok"] is True, result
+    # 응답의 streams는 요청한 흐름 그대로이고, 고른 옵션은 coverage에 나온다.
+    assert result["data"]["streams"] == {SYMBOL: ["day"]}
+    calls = ["B016C750", "B016C752", "B016C755"]
+    assert set(result["data"]["coverage"]) == {SYMBOL, *calls}
+    [job] = built.world.sandbox.jobs
+    assert job["streams"] == {SYMBOL: ["day"]} | {s: ["minute"] for s in calls}
+    assert set(cast(dict[str, object], job["contracts"])) == {SYMBOL, *calls}
+    # 옵션 실행에만 붙는 결과 칸(M7a). 이 옵션들은 봉이 없다.
+    body = result["data"]
+    assert body["no_price"] == {"count": 0, "recent": []}
+    assert body["expired_limits"] == 0
+    assert body["combo"] == {"outputs": 0, "filled": 0, "unfilled": 0, "rejected": 0}
+    assert body["coverage"]["B016C750"]["minute"]["days_with_bars"] == 0
+    assert any("거래가 드문" in w for w in body["warnings"])
+
+
+BAD_RANGES: list[tuple[dict[str, Any], str]] = [
+    (DECEMBER | {"expiry": "2026/12/10"}, "data.options.expiry"),
+    (DECEMBER | {"expiry": "20261210"}, "data.options.expiry"),
+    (DECEMBER | {"strikes": ["750"]}, BAD_STRIKES),
+    (DECEMBER | {"strikes": ["750", "755", "760"]}, BAD_STRIKES),
+    (DECEMBER | {"strikes": ["755", "750"]}, BAD_STRIKES),
+    (DECEMBER | {"strikes": ["-750", "755"]}, BAD_STRIKES),
+    (DECEMBER | {"strikes": ["7.5e2", "755"]}, BAD_STRIKES),
+    (DECEMBER | {"strikes": ["750", "NaN"]}, BAD_STRIKES),
+    (DECEMBER | {"kinds": []}, BAD_KINDS),
+    (DECEMBER | {"kinds": ["call", "call"]}, BAD_KINDS),
+    (DECEMBER | {"kinds": ["straddle"]}, BAD_KINDS),
+    (DECEMBER | {"kinds": ["CALL"]}, BAD_KINDS),
+]
+
+
+@pytest.mark.parametrize(("options", "said"), BAD_RANGES)
+def test_a_malformed_option_range_is_invalid_input(
+    serve: Serve, options: dict[str, Any], said: str
+) -> None:
+    built = option_lab()
+
+    result = run(serve, built.world, args(data=data(options=options)))
+
+    assert result["error"]["code"] == "INVALID_INPUT"
+    assert said in result["error"]["message"]
+    assert built.nh.requests == []
+    assert built.world.sandbox.jobs == []
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        DECEMBER | {"extra": 1},
+        {k: v for k, v in DECEMBER.items() if k != "kinds"},
+        DECEMBER | {"strikes": [750, 755]},
+        DECEMBER | {"strikes": "750-755"},
+    ],
+)
+def test_option_range_fields_are_exact(serve: Serve, options: dict[str, Any]) -> None:
+    world = option_lab().world
+
+    is_error, content = asyncio.run(_raw_call(serve, world, args(data=data(options=options))))
+
+    assert is_error is True, content
+    assert world.sandbox.jobs == []
+
+
+def test_an_option_backtest_needs_the_options_switch(serve: Serve) -> None:
+    built = option_lab(switch=False)
+
+    result = run(serve, built.world, args(data=data(options=DECEMBER)))
+
+    assert (result["error"]["code"], result["error"]["rule"]) == ("RISK_BLOCKED", "options_off")
+    assert "data.options" in result["error"]["message"]
+    assert KEYS_URL in result["error"]["message"]
+    assert built.nh.requests == []
+    assert built.world.sandbox.jobs == []

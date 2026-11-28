@@ -40,7 +40,7 @@ from nh_mcp.sandbox.wire import MAX_DETAIL
 from nh_mcp.strategies.backtest import simulate_events
 from nh_mcp.strategies.examples import MEAN_REVERSION, MEAN_REVERSION_PARAMS
 
-from .wire import SYMBOL, T0, TERMS, bars, job
+from .wire import CONTRACTS, SYMBOL, T0, TERMS, bars, job
 
 pytestmark = pytest.mark.docker
 
@@ -229,7 +229,7 @@ def test_runs_example_and_outputs_line_up_with_fills(sandbox_image: str) -> None
     assert reply.index is None
     # 봉 24개와 체결 이벤트 2개에 출력이 하나씩이다.
     assert len(reply.outputs) == 26
-    report = simulate_events(events, reply.outputs, TERMS)
+    report = simulate_events(events, reply.outputs, TERMS, CONTRACTS)
     assert (report.fills, len(report.trades)) == (2, 1)
     assert report.net_pnl == (Decimal("99.95") - Decimal("98.05")) * 250000
 
@@ -462,7 +462,7 @@ def test_fill_reaches_the_strategy_first_and_its_output_is_applied(sandbox_image
     # 봉0 → 목표 1. 봉1에서 351.05에 체결 → 체결 이벤트가 봉1보다 먼저 가고, ctx.positions가 1이라
     # 목표 2를 낸다. 그 목표가 봉2에서 352.05에 체결된다(두 번째 체결 이벤트).
     assert reply.outputs == [{SYMBOL: Target(1)}, {SYMBOL: Target(2)}, None, None, None, None]
-    report = simulate_events(events, reply.outputs, TERMS)
+    report = simulate_events(events, reply.outputs, TERMS, CONTRACTS)
     [held] = report.open_positions
     assert (report.fills, held.quantity, held.entry_price) == (2, 2, Decimal("351.55"))
 

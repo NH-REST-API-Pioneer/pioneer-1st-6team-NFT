@@ -25,6 +25,7 @@ from nh_mcp.domain import (
     SessionJob,
     SymbolTerms,
     Target,
+    TickBand,
 )
 from nh_mcp.sandbox.client import (
     TIMEOUT_SECONDS,
@@ -41,6 +42,8 @@ from nh_mcp.sandbox.wire import (
     result_to_json,
     session_to_json,
 )
+
+from .wire import futures
 
 TOKEN = "secret-token-" + "z" * 30
 SYMBOL = "A016C000"
@@ -72,7 +75,12 @@ def job() -> SandboxJob:
         params={"window": 5},
         streams={SYMBOL: frozenset({"minute"})},
         max_position=2,
-        terms={SYMBOL: SymbolTerms(Decimal("0.05"), Decimal("250000"), Decimal("1500"))},
+        terms={
+            SYMBOL: SymbolTerms(
+                (TickBand(Decimal(0), Decimal("0.05")),), Decimal("250000"), Decimal("1500")
+            )
+        },
+        contracts=futures(SYMBOL),
         events=[BarEvent(SYMBOL, "minute", candle(0)), BarEvent(SYMBOL, "minute", candle(1, None))],
     )
 
@@ -109,7 +117,18 @@ def test_sends_token_and_wire_job() -> None:
         "params": {"window": 5},
         "streams": {SYMBOL: ["minute"]},
         "max_position": 2,
-        "terms": {SYMBOL: {"tick": "0.05", "multiplier": "250000", "fee_per_fill": "1500"}},
+        "terms": {
+            SYMBOL: {"ticks": [["0", "0.05"]], "multiplier": "250000", "fee_per_fill": "1500"}
+        },
+        "contracts": {
+            SYMBOL: {
+                "kind": "future",
+                "expiry": "2026-12-10",
+                "strike": None,
+                "multiplier": "250000",
+                "underlying": "KOSPI",
+            }
+        },
         "events": [
             {
                 "type": "bar",
@@ -340,7 +359,12 @@ SESSION = SessionJob(
     params={"window": 5},
     streams={SYMBOL: frozenset({"minute"})},
     max_position=2,
-    terms={SYMBOL: SymbolTerms(Decimal("0.05"), Decimal("250000"), Decimal("1500"))},
+    terms={
+        SYMBOL: SymbolTerms(
+            (TickBand(Decimal(0), Decimal("0.05")),), Decimal("250000"), Decimal("1500")
+        )
+    },
+    contracts=futures(SYMBOL),
     expires_at=START + timedelta(days=7),
     model=b"\x00model",
 )

@@ -5,7 +5,7 @@ import base64
 import json
 from collections.abc import AsyncIterator
 from dataclasses import replace
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from functools import partial
 
@@ -15,6 +15,7 @@ import pytest
 from nh_mcp.domain import (
     MAX_MODEL_BYTES,
     BookEvent,
+    ContractInfo,
     MarketEvent,
     SandboxJob,
     SandboxResult,
@@ -22,6 +23,7 @@ from nh_mcp.domain import (
     SessionJob,
     SymbolTerms,
     Target,
+    TickBand,
     TickEvent,
 )
 from nh_mcp.sandbox import executor
@@ -31,7 +33,7 @@ from nh_mcp.sandbox.wire import MAX_MODEL_TEXT, TOKEN_HEADER, event_to_wire, job
 from nh_mcp.services.backtest import MAX_CODE_BYTES, MAX_PARAMS_BYTES, MAX_SYMBOLS
 from nh_mcp.strategies.examples import MEAN_REVERSION, MEAN_REVERSION_PARAMS
 
-from .wire import SYMBOL, T0, TERMS, bars, job
+from .wire import CONTRACTS, SYMBOL, T0, TERMS, bars, futures, job
 
 TOKEN = "t" * 40
 CODE = "def on_event(event, ctx):\n    return None\n"
@@ -98,6 +100,24 @@ def test_body_round_trips_into_the_same_job() -> None:
     assert run.calls == [work]
 
 
+def test_a_price_band_ladder_round_trips() -> None:
+    """옵션은 가격대마다 틱이 다르다. 사다리 전체가 그대로 실행기에 닿는다."""
+    ladder = (TickBand(Decimal(0), Decimal("0.01")), TickBand(Decimal(10), Decimal("0.05")))
+    work = replace(
+        job(CODE, bars(2)), terms={SYMBOL: SymbolTerms(ladder, Decimal("250000"), Decimal(0))}
+    )
+    assert job_to_json(work)["terms"] == {
+        SYMBOL: {
+            "ticks": [["0", "0.01"], ["10", "0.05"]],
+            "multiplier": "250000",
+            "fee_per_fill": "0",
+        }
+    }
+    run = FakeRun()
+    assert send(run, job_to_json(work)).status_code == 200
+    assert run.calls == [work]
+
+
 @pytest.mark.parametrize("field", ["image", "limits", "args", "model_path", "volumes", "bars"])
 def test_unknown_field_is_refused(field: str) -> None:
     assert_refused(body(**{field: "x"}))
@@ -137,7 +157,8 @@ def test_bad_model_is_refused(model: object) -> None:
 
 
 @pytest.mark.parametrize(
-    "missing", ["code", "params", "streams", "max_position", "terms", "events", "model"]
+    "missing",
+    ["code", "params", "streams", "max_position", "terms", "contracts", "events", "model"],
 )
 def test_missing_field_is_refused(missing: str) -> None:
     payload = body()
@@ -223,8 +244,12 @@ def test_a_full_size_job_fits_the_body_cap() -> None:
         streams={s: frozenset({"tick", "book"}) for s in symbols},
         max_position=100,
         terms={
-            s: SymbolTerms(Decimal("0.05"), Decimal("250000"), Decimal("1500")) for s in symbols
+            s: SymbolTerms(
+                (TickBand(Decimal(0), Decimal("0.05")),), Decimal("250000"), Decimal("1500")
+            )
+            for s in symbols
         },
+        contracts=futures(*symbols),
         events=events,
     )
     payload = json.dumps(job_to_json(work)).encode()
@@ -267,6 +292,7 @@ def tick_book_job() -> SandboxJob:
         streams={SYMBOL: frozenset({"tick", "book"})},
         max_position=3,
         terms=TERMS,
+        contracts=CONTRACTS,
         events=[tick, BookEvent(SYMBOL, T0, levels, ())],
     )
 
@@ -297,7 +323,63 @@ def test_bad_tick_and_book_events_are_refused(event: object) -> None:
     assert_refused({**job_to_json(tick_book_job()), "events": [event]})
 
 
-TERMS_WIRE: Body = {"tick": "0.05", "multiplier": "250000", "fee_per_fill": "0"}
+TERMS_WIRE: Body = {"ticks": [["0", "0.05"]], "multiplier": "250000", "fee_per_fill": "0"}
+FUTURE_WIRE: Body = {
+    "kind": "future",
+    "expiry": "2026-12-10",
+    "strike": None,
+    "multiplier": "250000",
+    "underlying": "KOSPI",
+}
+CALL_WIRE: Body = {**FUTURE_WIRE, "kind": "call", "strike": "752.5"}
+
+
+def test_an_option_contract_round_trips_with_a_normalized_strike() -> None:
+    """ctx.contracts의 값은 문자열이다. 마스터의 행사가 752.50은 "752.5"로 간다."""
+    call = ContractInfo("call", date(2026, 12, 10), Decimal("752.50"), Decimal("250000"), "KOSPI")
+    work = replace(job(CODE, bars(2)), contracts={SYMBOL: call})
+    assert job_to_json(work)["contracts"] == {SYMBOL: CALL_WIRE}
+    run = FakeRun()
+    assert send(run, job_to_json(work)).status_code == 200
+    assert run.calls == [work]
+
+
+@pytest.mark.parametrize(
+    "contract",
+    [
+        {**FUTURE_WIRE, "extra": "1"},
+        {k: v for k, v in FUTURE_WIRE.items() if k != "underlying"},
+        {**FUTURE_WIRE, "kind": "option"},
+        {**FUTURE_WIRE, "kind": 1},
+        {**FUTURE_WIRE, "expiry": "20261210"},
+        {**FUTURE_WIRE, "expiry": "2026-12-32"},
+        {**FUTURE_WIRE, "expiry": None},
+        {**FUTURE_WIRE, "strike": "750"},  # 선물에는 행사가가 없다
+        {**CALL_WIRE, "strike": None},  # 옵션에는 행사가가 있어야 한다
+        {**CALL_WIRE, "strike": "0"},
+        {**CALL_WIRE, "strike": "-752.5"},
+        {**CALL_WIRE, "strike": 752.5},
+        {**CALL_WIRE, "strike": "7.525e2"},
+        {**FUTURE_WIRE, "multiplier": "0"},
+        {**FUTURE_WIRE, "multiplier": "-250000"},
+        {**FUTURE_WIRE, "multiplier": 250000},
+        {**FUTURE_WIRE, "underlying": ""},
+        {**FUTURE_WIRE, "underlying": 1},
+        {**FUTURE_WIRE, "underlying": "K" * 65},
+        "future",
+    ],
+)
+def test_malformed_contracts_are_refused(contract: object) -> None:
+    assert_refused(body(contracts={SYMBOL: contract}))
+
+
+@pytest.mark.parametrize(
+    "contracts",
+    [{}, {SYMBOL: FUTURE_WIRE, "B": FUTURE_WIRE}, {"B": FUTURE_WIRE}, [FUTURE_WIRE], None],
+    ids=["none", "undeclared", "other-symbol", "list", "null"],
+)
+def test_contracts_must_cover_exactly_the_declared_symbols(contracts: object) -> None:
+    assert_refused(body(contracts=contracts))
 
 
 @pytest.mark.parametrize(
@@ -319,8 +401,19 @@ TERMS_WIRE: Body = {"tick": "0.05", "multiplier": "250000", "fee_per_fill": "0"}
         {"terms": {}},
         {"terms": {SYMBOL: TERMS_WIRE, "B": TERMS_WIRE}},  # 흐름이 없는 종목
         {"terms": {SYMBOL: {**TERMS_WIRE, "extra": "1"}}},
-        {"terms": {SYMBOL: {**TERMS_WIRE, "tick": "0"}}},
-        {"terms": {SYMBOL: {**TERMS_WIRE, "tick": 0.05}}},
+        # 예전 모양(틱 하나)
+        {"terms": {SYMBOL: {"tick": "0.05", "multiplier": "250000", "fee_per_fill": "0"}}},
+        {"terms": {SYMBOL: {**TERMS_WIRE, "ticks": []}}},
+        {"terms": {SYMBOL: {**TERMS_WIRE, "ticks": "0.05"}}},
+        {"terms": {SYMBOL: {**TERMS_WIRE, "ticks": [["10", "0.05"], ["0", "0.01"]]}}},  # 순서
+        {"terms": {SYMBOL: {**TERMS_WIRE, "ticks": [["0", "0.01"], ["0", "0.05"]]}}},  # 겹침
+        {"terms": {SYMBOL: {**TERMS_WIRE, "ticks": [["1", "0.05"]]}}},  # 0에서 시작하지 않음
+        {"terms": {SYMBOL: {**TERMS_WIRE, "ticks": [["0", "0"]]}}},
+        {"terms": {SYMBOL: {**TERMS_WIRE, "ticks": [["0", "0.01"], ["10", "-0.05"]]}}},
+        {"terms": {SYMBOL: {**TERMS_WIRE, "ticks": [["0", 0.05]]}}},
+        {"terms": {SYMBOL: {**TERMS_WIRE, "ticks": [["0"]]}}},
+        {"terms": {SYMBOL: {**TERMS_WIRE, "ticks": [["0", "0.05", "1"]]}}},
+        {"terms": {SYMBOL: {**TERMS_WIRE, "ticks": [{"from": "0", "tick": "0.05"}]}}},
         {"terms": {SYMBOL: {**TERMS_WIRE, "multiplier": "-1"}}},
         {"terms": {SYMBOL: {**TERMS_WIRE, "fee_per_fill": "-1"}}},
     ],

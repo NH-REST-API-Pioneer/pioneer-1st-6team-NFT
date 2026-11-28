@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -8,6 +8,7 @@ from nh_mcp.domain import (
     BarEvent,
     BookEvent,
     Candle,
+    ContractInfo,
     FillEvent,
     MarketEvent,
     Output,
@@ -15,6 +16,7 @@ from nh_mcp.domain import (
     StrategyEvent,
     SymbolTerms,
     Target,
+    TickBand,
     TickEvent,
 )
 from nh_mcp.strategies.backtest import (
@@ -29,9 +31,11 @@ from nh_mcp.strategies.backtest import (
 
 A, B = "A", "B"
 TERMS = {
-    A: SymbolTerms(Decimal("0.05"), Decimal("250000"), Decimal("1000")),
-    B: SymbolTerms(Decimal("1"), Decimal("10"), Decimal("2")),
+    A: SymbolTerms((TickBand(Decimal(0), Decimal("0.05")),), Decimal("250000"), Decimal("1000")),
+    B: SymbolTerms((TickBand(Decimal(0), Decimal("1")),), Decimal("10"), Decimal("2")),
 }
+FUTURE = ContractInfo("future", date(2026, 12, 10), None, Decimal("250000"), "KOSPI")
+CONTRACTS = {A: FUTURE, B: FUTURE}
 T0 = datetime(2026, 11, 2, 9, 0, tzinfo=KST)
 
 
@@ -70,7 +74,7 @@ type Step = tuple[MarketEvent, list[FillEvent], Output]
 
 
 def run(steps: list[Step]) -> Simulator:
-    sim = Simulator(TERMS)
+    sim = Simulator(TERMS, CONTRACTS)
     for i, (event, expected, output) in enumerate(steps):
         assert (i, sim.on_market(event)) == (i, expected)
         sim.on_output(output, decision_time(event))
@@ -234,6 +238,42 @@ def test_tick_run_fills_at_next_tick_and_never_on_book() -> None:
     ]
 
 
+# 코스피200옵션의 가격대별 틱: 10 미만은 0.01, 10 이상은 0.05.
+OPTION = "O"
+OPTION_TERMS = {
+    OPTION: SymbolTerms(
+        (TickBand(Decimal(0), Decimal("0.01")), TickBand(Decimal(10), Decimal("0.05"))),
+        Decimal("250000"),
+        Decimal(0),
+    )
+}
+OPTION_CONTRACTS = {
+    OPTION: ContractInfo("call", date(2026, 12, 10), Decimal("760"), Decimal("250000"), "KOSPI")
+}
+
+
+@pytest.mark.parametrize(
+    ("position", "open_price", "filled"),
+    [
+        (1, "9.98", "9.99"),
+        (1, "9.99", "10.00"),  # 경계로 올라간다
+        (1, "10.00", "10.05"),
+        (-1, "10.05", "10.00"),
+        (-1, "10.00", "9.99"),  # 경계에서는 아래 칸의 틱으로 내려간다
+        (-1, "9.99", "9.98"),
+    ],
+)
+def test_market_fill_is_one_tick_of_the_price_band_on_the_unfavorable_side(
+    position: int, open_price: str, filled: str
+) -> None:
+    sim = Simulator(OPTION_TERMS, OPTION_CONTRACTS)
+    sim.on_market(minute(OPTION, 0, "9.50 9.50 9.50 9.50"))
+    sim.on_output({OPTION: Target(position)}, m(1))
+    side: Side = "buy" if position > 0 else "sell"
+    bar = minute(OPTION, 1, f"{open_price} 11 9 {open_price}")
+    assert sim.on_market(bar) == [fill(OPTION, m(1), side, 1, filled)]
+
+
 END: list[Step] = [
     (tick(A, 0, "100"), [], {A: Target(-1)}),
     (tick(A, 1, "100"), [fill(A, s(1), "sell", 1, "99.95")], None),
@@ -284,7 +324,7 @@ REPLAY_OUTPUTS: list[Output] = [
 
 
 def test_replay_feeds_fill_outputs_before_their_event() -> None:
-    r = simulate_events(REPLAY_EVENTS, REPLAY_OUTPUTS, TERMS)
+    r = simulate_events(REPLAY_EVENTS, REPLAY_OUTPUTS, TERMS, CONTRACTS)
     # 체결에 낸 B 주문은 09:01 판단이라 B 09:01 봉(50 + 1틱)에 체결된다. 09:02 봉이면 61이었다.
     assert [(h.symbol, h.entry_price) for h in r.open_positions] == [
         (A, Decimal("100.05")),
@@ -296,11 +336,11 @@ def test_replay_feeds_fill_outputs_before_their_event() -> None:
 @pytest.mark.parametrize("outputs", [REPLAY_OUTPUTS[:-1], [*REPLAY_OUTPUTS, None], []])
 def test_replay_rejects_outputs_that_do_not_line_up(outputs: list[Output]) -> None:
     with pytest.raises(ValueError):
-        simulate_events(REPLAY_EVENTS, outputs, TERMS)
+        simulate_events(REPLAY_EVENTS, outputs, TERMS, CONTRACTS)
 
 
 def test_fills_come_back_with_positions_already_updated() -> None:
-    sim = Simulator(TERMS)
+    sim = Simulator(TERMS, CONTRACTS)
     sim.on_output({A: Target(-3)}, s(0))
     assert sim.positions == {A: 0, B: 0}
     assert sim.on_market(tick(A, 0, "100")) == [fill(A, s(0), "sell", 3, "99.95")]
@@ -329,8 +369,13 @@ def test_decision_time(event: StrategyEvent, expected: datetime) -> None:
 
 
 def test_symbol_without_terms_is_rejected() -> None:
-    sim = Simulator(TERMS)
+    sim = Simulator(TERMS, CONTRACTS)
     with pytest.raises(ValueError):
         sim.on_market(tick("C", 0, "1"))
     with pytest.raises(ValueError):
         sim.on_output({"C": Target(1)}, s(0))
+
+
+def test_terms_and_contracts_must_name_the_same_symbols() -> None:
+    with pytest.raises(ValueError):
+        Simulator(TERMS, {A: FUTURE})

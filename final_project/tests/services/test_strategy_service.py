@@ -21,6 +21,7 @@ from nh_mcp.domain import (
     KST,
     JsonValue,
     ModelHash,
+    OptionSet,
     RiskLimits,
     StrategyScope,
     Stream,
@@ -75,7 +76,7 @@ def key_for(
     params: dict[str, JsonValue] | None = None,
     model: ModelHash | None = None,
 ) -> RunKey:
-    return run_key(code, PARAMS if params is None else params, chosen, model)
+    return run_key(code, PARAMS if params is None else params, chosen, model, None)
 
 
 def add_run(conn: sqlite3.Connection, user: UserId, key: RunKey, status: str = SUCCESS) -> None:
@@ -376,6 +377,20 @@ def test_failed_runs_do_not_count(status: str) -> None:
         go(desk)
 
     assert caught.value.rule == NOT_BACKTESTED
+
+
+def test_a_backtest_with_an_option_set_never_backs_a_preview() -> None:
+    """preview_strategy는 M7b 전까지 옵션 종목 묶음을 받지 않는다. 코드·파라미터·흐름·모델이 같아도
+    옵션 종목 묶음으로 돌린 백테스트는 근거가 되지 못한다."""
+    desk = Desk(with_run=False)
+    december = OptionSet(date(2026, 12, 10), (Decimal("750"), Decimal("755")), frozenset({"call"}))
+    add_run(desk.conn, desk.user, run_key(CODE, PARAMS, DAY, None, december))
+
+    with pytest.raises(RiskBlocked) as caught:
+        go(desk)
+
+    assert caught.value.rule == NOT_BACKTESTED
+    assert desk.tokens() == []
 
 
 def test_another_symbol_is_not_backtested() -> None:

@@ -142,6 +142,14 @@ class DomesticOptions:
             }
         )
 
+    async def monthly(self, expiry: date) -> list[Contract]:
+        """마스터의 코스피200 월물 옵션(콜·풋) 가운데 만기가 expiry인 것. 위클리·미니는 빠진다."""
+        return [
+            c
+            for c in await self._master.contracts()
+            if c.underlying == MONTHLY and c.kind in SIDES and c.expiry == expiry
+        ]
+
     async def chain(self, user_id: UserId, expiry: date) -> OptionChain:
         master = {c.symbol: c for c in await self._master.contracts()}
         client = await self._pool.client_for(user_id, "domestic")

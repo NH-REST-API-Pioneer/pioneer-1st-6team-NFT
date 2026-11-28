@@ -15,7 +15,7 @@ from nh_mcp.domain import (
     RiskLimits,
     UserId,
 )
-from nh_mcp.store import combos, db, limits, option_holdings, orders
+from nh_mcp.store import backtests, combos, db, limits, option_holdings, orders
 from nh_mcp.store.orders import Origin
 
 NOW = db.stamp(datetime(2026, 12, 1, 1, 0, tzinfo=UTC))
@@ -209,6 +209,49 @@ def test_rebuilt_backtest_runs_survives_the_next_open(tmp_path: Path) -> None:
     assert second.execute("SELECT streams FROM backtest_runs").fetchall() == [
         ('{"A016C000":["day"]}',)
     ]
+
+
+# M6까지의 backtest_runs. 옵션 종목 묶음 칸(M7a)이 없다.
+OPTIONS_LINE = "    options TEXT,\n"
+
+
+def make_m6_db(path: Path) -> None:
+    """지금 SCHEMA에서 backtest_runs의 options 칸만 빼고, 그 표에 성공 기록 하나를 넣는다."""
+    assert OPTIONS_LINE in db.BACKTEST_RUNS
+    conn = sqlite3.connect(path)
+    conn.executescript(db.SCHEMA.replace(OPTIONS_LINE, ""))
+    conn.execute(
+        "INSERT INTO users (id, google_sub, email, created_at) VALUES (1, 's', 'a@x.com', ?)",
+        (NOW,),
+    )
+    conn.execute(
+        "INSERT INTO backtest_runs (user_id, market, streams, code_hash, model_hash, code, "
+        "params, settings, requested_start, requested_end, bar_count, status, created_at) VALUES "
+        "(1, 'domestic', '{\"A016C000\":[\"day\"]}', 'h', NULL, 'c', '{}', '{}', '2026-11-02', "
+        "'2026-11-30', 5, 'ok', ?)",
+        (NOW,),
+    )
+    conn.commit()
+    assert "options" not in columns(conn, "backtest_runs")
+    conn.close()
+
+
+def test_m6_backtest_runs_keeps_its_rows_and_gains_the_option_range(tmp_path: Path) -> None:
+    """옵션 범위 칸만 더한다. 옛 기록은 옵션 없는 실행(NULL)이라 미리보기의 근거로 남는다."""
+    path = tmp_path / "nh.db"
+    make_m6_db(path)
+
+    conn = db.connect(path)
+
+    assert "options" in columns(conn, "backtest_runs")
+    assert conn.execute("SELECT streams, options FROM backtest_runs").fetchall() == [
+        ('{"A016C000":["day"]}', None)
+    ]
+    key = backtests.RunKey("domestic", '{"A016C000":["day"]}', "h", "{}", None, None)
+    assert backtests.has_success(conn, UserId(1), key)
+    conn.close()
+    again = db.connect(path)
+    assert again.execute("SELECT COUNT(*) FROM backtest_runs").fetchone() == (1,)
 
 
 # orders의 맨 뒤 두 칸. run_id(M4b) 전에는 둘 다 없고, combo_id(M6) 전에는 combo_id만 없다.

@@ -12,8 +12,16 @@ from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 
-from nh_mcp.domain import ChainRow, Clock, Contract, JsonValue, OptionChain, UserId
-from nh_mcp.guard.risk import OPTION_KINDS, OPTION_SELL_OFF, OPTIONS_OFF
+from nh_mcp.domain import (
+    OPTION_KINDS,
+    ChainRow,
+    Clock,
+    Contract,
+    JsonValue,
+    OptionChain,
+    UserId,
+)
+from nh_mcp.guard.risk import OPTION_SELL_OFF, OPTIONS_OFF
 from nh_mcp.markets.domestic_master import MasterUnavailable
 from nh_mcp.markets.options import BoardUnavailable, DomesticOptions
 from nh_mcp.services.orders import RiskBlocked
@@ -95,11 +103,12 @@ class OptionService:
     def require_for(self, user_id: UserId, contract: Contract) -> None:
         """옵션 종목이면 "옵션"이 켜져 있어야 한다. 선물은 그대로 지나간다."""
         if contract.kind in OPTION_KINDS:
-            self._require_options(user_id)
+            self.require_options(user_id)
 
-    def _require_options(self, user_id: UserId) -> None:
+    def require_options(self, user_id: UserId, message: str = OPTIONS_ARE_OFF) -> None:
+        """ "옵션"이 꺼져 있으면 RiskBlocked(options_off). message는 못 하는 일을 알리는 문장."""
         if not features.enabled(self._conn, user_id, OPTIONS):
-            raise RiskBlocked(OPTIONS_OFF, OPTIONS_ARE_OFF)
+            raise RiskBlocked(OPTIONS_OFF, message)
 
     def _log(self, user_id: UserId, detail: dict[str, JsonValue]) -> None:
         audit.record(self._conn, user_id, "options.switch", detail, self._clock())
@@ -111,7 +120,7 @@ class OptionService:
 
         "옵션"이 꺼져 있으면 NH를 부르기 전에 RiskBlocked(options_off).
         """
-        self._require_options(user_id)
+        self.require_options(user_id)
         try:
             expiries = await self._options.expiries()
             chosen = expiry or (expiries[0] if expiries else None)
@@ -122,3 +131,10 @@ class OptionService:
             raise Unavailable() from None
         atm, rows = near_money(chain.rows, chain.spot, around)
         return ChainView(replace(chain, rows=rows), expiries, atm, len(chain.rows))
+
+    async def monthly(self, expiry: date) -> list[Contract]:
+        """마스터의 코스피200 월물 옵션 가운데 만기가 expiry인 것. 마스터가 없으면 Unavailable."""
+        try:
+            return await self._options.monthly(expiry)
+        except MasterUnavailable:
+            raise Unavailable() from None
