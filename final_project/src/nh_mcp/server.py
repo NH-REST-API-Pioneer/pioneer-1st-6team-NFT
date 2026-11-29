@@ -42,6 +42,7 @@ from nh_mcp.models.page import MODELS_PATH, ModelsPage, add_models_routes
 from nh_mcp.models.store import ModelStore, remove_drafts
 from nh_mcp.nh.clients import ClientPool
 from nh_mcp.ops.rate_limit import LIMITS, RateLimiter
+from nh_mcp.prompts import register_prompts
 from nh_mcp.realtime.recorder import Recorder, pool_login
 from nh_mcp.realtime.session import Connect, Link, open_socket
 from nh_mcp.runner.run import Deps
@@ -105,6 +106,9 @@ def build_server(
         """
         return envelope.ok({"pong": True}, envelope.meta(ENV, clock()))
 
+    # 대본(MCP 프롬프트)은 글이라 조립 재료가 없다. attach가 붙이는 도구를 이 순서로 쓰라고 말할
+    # 뿐이고 서버 검사는 그대로다.
+    register_prompts(mcp)
     return mcp
 
 

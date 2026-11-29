@@ -66,7 +66,7 @@ name = "계층 의존 방향"
 type = "layers"
 containers = ["nh_mcp"]
 layers = [
-    "tools | runner",
+    "tools | runner | prompts",
     "services",
     "markets",
     "realtime",
@@ -158,4 +158,28 @@ ignore_imports = [
     "nh_mcp.sandbox.** -> nh_mcp.domain",
     "nh_mcp.strategies.** -> nh_mcp.domain",
     "nh_mcp.sandbox.container -> nh_mcp.strategies.backtest",
+]
+
+[[tool.importlinter.contracts]]
+name = "서버·도구·대본·실행기·서비스는 운영자 지표 명령을 부르지 않는다(사용자를 가로질러 읽음)"
+type = "forbidden"
+source_modules = [
+    "nh_mcp.server",
+    "nh_mcp.tools",
+    "nh_mcp.prompts",
+    "nh_mcp.runner",
+    "nh_mcp.services",
+]
+forbidden_modules = ["nh_mcp.ops.metrics"]
+# 불변식 8(2026-11-29 사람 승인). 지표 명령은 운영자가 서버에서만 돌린다. 사용자에게 남의 값이 나가는
+# 길(도구·대본·서버)이 이 모듈에 닿지 못하게 간접 import도 막는다.
+
+[[tool.importlinter.contracts]]
+name = "대본은 domain만 import한다(글만 주고 서비스·시장·NH·guard를 부르지 않음)"
+type = "forbidden"
+source_modules = ["nh_mcp.prompts"]
+forbidden_modules = ["nh_mcp.*"]
+# 대본은 도구를 부르라는 글일 뿐이다. 안전은 서버 코드가 맡는다(`safety.md` 첫 줄).
+ignore_imports = [
+    "nh_mcp.prompts -> nh_mcp.domain",
 ]

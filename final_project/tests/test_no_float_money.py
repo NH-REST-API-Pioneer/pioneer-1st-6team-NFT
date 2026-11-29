@@ -5,7 +5,17 @@ from pathlib import Path
 
 PACKAGE = Path(__file__).resolve().parents[1] / "src" / "nh_mcp"
 # 가격 · 수량 · 금액이 지나가는 곳. 시간 간격만 다루는 nh/의 전송 설정은 대상이 아니다.
-MONEY_MODULES = ["domain.py", "envelope.py", "markets", "services", "tools", "guard", "strategies"]
+# ops는 지표 명령의 비율(Decimal)도 같은 관례다.
+MONEY_MODULES = [
+    "domain.py",
+    "envelope.py",
+    "markets",
+    "services",
+    "tools",
+    "guard",
+    "strategies",
+    "ops",
+]
 
 
 def float_uses(source: str) -> list[int]:
