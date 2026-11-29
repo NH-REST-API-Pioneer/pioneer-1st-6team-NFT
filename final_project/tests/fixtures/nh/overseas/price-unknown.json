@@ -1,0 +1,17 @@
+{
+  "path": "/trade/v1/overseas/price",
+  "request": {
+    "Iccurs1": {
+      "iccurs1_exch_cd": "FCME",
+      "iccurs1_sym": "XXXZ26"
+    }
+  },
+  "status": 400,
+  "body": {
+    "errorTime": "2026-11-29 13:32:53",
+    "errorMessage": "해당 종목에 대한 종목정보를 찾을 수 없습니다. [종목: XXXZ26]",
+    "errorStatus": 400,
+    "errorCode": "ETR029",
+    "errorPath": "/trade/v1/overseas/price"
+  }
+}

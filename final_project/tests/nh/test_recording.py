@@ -52,6 +52,31 @@ def test_scrub_removes_account_identifiers_and_tokens() -> None:
     assert isinstance(cleaned, dict) and cleaned["ac_no"] == REDACTED
 
 
+def test_scrub_removes_overseas_account_ip_and_operator_fields() -> None:
+    """해외 주문 내역의 계좌번호·IP·작업자 ID, O1 구독 응답의 action_acnt(계좌번호)."""
+    history: dict[str, JsonValue] = {
+        "Occurs1": [
+            {
+                "occurs1_ac_no": "98765432101",
+                "occurs1_ip_addr": "192.168.7.8",
+                "occurs1_user_id": "OPER0001",
+                "occurs1_sym": "ESZ26",
+                "occurs1_ord_no": "0000000477",
+            }
+        ]
+    }
+    subscribed: dict[str, JsonValue] = {
+        "code": "RT_INIT",
+        "data": {"action": "A", "action_code": "O1", "action_acnt": "98765432101"},
+    }
+
+    text = json.dumps([scrub(history), scrub(subscribed)], ensure_ascii=False)
+
+    for secret in ("98765432101", "192.168.7.8", "OPER0001"):
+        assert secret not in text
+    assert "ESZ26" in text and "0000000477" in text and "RT_INIT" in text
+
+
 def fake_nh(body: JsonValue) -> httpx2.MockTransport:
     def handle(request: httpx2.Request) -> httpx2.Response:
         if request.url.path == TOKEN_PATH:

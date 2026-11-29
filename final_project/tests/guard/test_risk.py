@@ -229,6 +229,17 @@ def test_daily_loss_boundary() -> None:
     assert (d.allowed, d.rule) == (False, DAILY_LOSS)
 
 
+@pytest.mark.parametrize(("currency", "cap"), [("KRW", "500000원"), ("USD", "500000달러")])
+def test_daily_loss_message_is_in_the_account_currency(currency: str, cap: str) -> None:
+    """금액 단위만 계좌 통화를 따른다. 판정은 통화와 상관없다."""
+    acc = replace(account("-300000", "-200000"), currency=currency)
+
+    d = evaluate(risk_input(account=acc))
+
+    assert (d.allowed, d.rule) == (False, DAILY_LOSS)
+    assert d.message == f"일일 손실 한도 {cap}에 닿았습니다."
+
+
 @pytest.mark.parametrize(("realized", "unrealized"), [(None, "0"), ("0", None), (None, None)])
 def test_daily_loss_blocks_missing_pnl(realized: str | None, unrealized: str | None) -> None:
     d = evaluate(risk_input(account=account(realized, unrealized)))

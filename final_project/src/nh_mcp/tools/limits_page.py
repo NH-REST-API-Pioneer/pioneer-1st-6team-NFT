@@ -14,8 +14,8 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from nh_mcp.auth.pages import checked_form, csrf_input, form_field, html_page
 from nh_mcp.auth.web import APPROVE_PREFIX, LOGIN_PATH, TOKEN_CHARS, GoogleWebLogin, WebUser
-from nh_mcp.domain import RiskLimits
-from nh_mcp.services.limits import APPROVE_PATH, LimitService
+from nh_mcp.domain import MARKET_NAMES, RiskLimits, money
+from nh_mcp.services.limits import APPROVE_PATH, LimitService, PendingLimits
 
 TITLE = "NH 한도 승인"
 ROUTE = APPROVE_PATH + "/{token}"
@@ -36,12 +36,13 @@ _LABELS = (
 )
 
 
-def _value(limits: RiskLimits | None) -> tuple[str, ...]:
-    """_LABELS 순서의 값. 옵션 한도나 묶음 한도가 없으면 그 칸은 "없음"이다."""
+def _value(limits: RiskLimits | None, currency: str) -> tuple[str, ...]:
+    """_LABELS 순서의 값. 하루 손실은 그 시장 계좌의 통화로 쓴다. 옵션 한도나 묶음 한도가 없으면
+    그 칸은 "없음"이다(옵션은 국내만)."""
     if limits is None:
         return ("없음",) * len(_LABELS)
     futures = (
-        f"{limits.daily_loss}원",
+        money(limits.daily_loss, currency),
         f"{limits.max_position}계약",
         f"{limits.max_order_qty}계약",
     )
@@ -62,11 +63,11 @@ def _message(text: str, status: int = 200) -> HTMLResponse:
     return html_page(TITLE, f"<h1>한도 승인</h1><p class='result'>{escape(text)}</p>", status)
 
 
-def _review(user: WebUser, current: RiskLimits | None, requested: RiskLimits) -> str:
+def _review(user: WebUser, pending: PendingLimits, currency: str) -> str:
     rows = zip(
         _LABELS,
-        _value(current),
-        _value(requested),
+        _value(pending.current, currency),
+        _value(pending.requested, currency),
         strict=True,
     )
     table = "".join(
@@ -75,7 +76,8 @@ def _review(user: WebUser, current: RiskLimits | None, requested: RiskLimits) ->
     )
     return f"""
 <h1>한도 승인</h1>
-<p>{escape(user.email)} 로 로그인했습니다. AI가 요청한 한도 변경을 확인해 주세요.</p>
+<p>{escape(user.email)} 로 로그인했습니다. AI가 요청한 {MARKET_NAMES[pending.market]} 한도 변경을
+확인해 주세요.</p>
 <table><tr><th>항목</th><th>지금</th><th>바뀔 값</th></tr>{table}</table>
 <p class='note'>직접 요청한 변경이 아니면 거절하세요. 링크는 곧 만료되고 한 번만 쓸 수 있습니다.</p>
 <form method='post'>
@@ -102,7 +104,8 @@ class LimitsPage:
         pending = self._service.pending(user.user_id, token)
         if pending is None:
             return _message(GONE)
-        return html_page(TITLE, _review(user, *pending))
+        currency = self._service.currency(pending.market)
+        return html_page(TITLE, _review(user, pending, currency))
 
     async def decide(self, request: Request) -> Response:
         checked = await checked_form(self._login, request)

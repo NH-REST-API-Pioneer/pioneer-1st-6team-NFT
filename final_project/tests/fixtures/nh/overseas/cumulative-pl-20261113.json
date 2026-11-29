@@ -1,0 +1,36 @@
+{
+  "path": "/trade/v1/overseas/cumulative-pl",
+  "request": {
+    "nxt_key": "",
+    "inq_strt_dt": "20261113",
+    "inq_ed_dt": "20261113",
+    "prd_cd": "",
+    "cvs_cur_cd": "USD",
+    "cur_cd": "USD"
+  },
+  "status": 200,
+  "body": {
+    "nxt_key": "",
+    "Occurs1": [
+      {
+        "occurs1_fee": "00000000000000000128.000",
+        "occurs1_cls_pl_amt": "-0000000000000000300.000",
+        "occurs1_cur_cd": "USD",
+        "occurs1_net_pl_amt": "-0000000000000000428.000",
+        "occurs1_prd_cd": "HG",
+        "occurs1_pl_amt": "00000000000000000000.000",
+        "occurs1_prd_nm": "Copper"
+      },
+      {
+        "occurs1_fee": "00000000000000000128.000",
+        "occurs1_cls_pl_amt": "-0000000000000000300.000",
+        "occurs1_cur_cd": "USD",
+        "occurs1_net_pl_amt": "-0000000000000000428.000",
+        "occurs1_prd_cd": "-----",
+        "occurs1_pl_amt": "00000000000000000000.000",
+        "occurs1_prd_nm": "USD의 USD환산합계"
+      }
+    ],
+    "nrec": "0002"
+  }
+}

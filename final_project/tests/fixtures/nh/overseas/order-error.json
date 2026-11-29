@@ -1,0 +1,12 @@
+{
+  "path": "/trade/v1/overseas/order-error",
+  "request": {
+    "nxt_key": "",
+    "inq_dt": "20261129"
+  },
+  "status": 200,
+  "body": {
+    "nxt_key": "",
+    "nrec": "0000"
+  }
+}

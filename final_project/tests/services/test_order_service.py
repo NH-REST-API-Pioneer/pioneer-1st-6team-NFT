@@ -135,7 +135,9 @@ class Setup:
         products = DomesticProducts(self.world.pool, self.clock)
         if with_limits:
             limits.put(self.conn, self.user, "domestic", LIMITS, T0)
-        self.service = OrderService(self.conn, self.clock, domestic, products, orders_enabled)
+        self.service = OrderService(
+            self.conn, self.clock, {"domestic": domestic}, {"domestic": products}, orders_enabled
+        )
 
     def preview(self, order: OrderRequest = BUY) -> Preview:
         return asyncio.run(self.service.preview(self.user, order))
@@ -250,6 +252,21 @@ def test_preview_of_a_future_without_tick_rules_is_blocked_as_order_format() -> 
         s.preview(replace(BUY, symbol=STOCK_FUTURE, price=Decimal("12000")))
 
     assert caught.value.rule == "order_format"
+    assert s.tokens() == 0
+    (detail,) = s.audit("order.preview")
+    assert (detail["outcome"], detail["rule"]) == ("blocked", "order_format")
+
+
+def test_preview_in_a_market_with_no_module_is_blocked_as_order_format_before_nh() -> None:
+    """Setup은 국내 모듈만 연결한다. 해외 주문은 지금처럼 주문 형식으로 막히고 NH에 닿지 않는다."""
+    s = Setup()
+
+    with pytest.raises(RiskBlocked) as caught:
+        s.preview(replace(BUY, market="overseas"))
+
+    assert caught.value.rule == "order_format"
+    assert caught.value.message == "국내(domestic) 선물과 옵션만 주문할 수 있습니다."
+    assert s.nh.paths() == []
     assert s.tokens() == 0
     (detail,) = s.audit("order.preview")
     assert (detail["outcome"], detail["rule"]) == ("blocked", "order_format")

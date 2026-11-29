@@ -13,7 +13,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from nh_mcp.auth.pages import checked_form, csrf_input, form_field, html_page
 from nh_mcp.auth.web import KEYS_PATH, LOGIN_PATH, LOGOUT_PATH, GoogleWebLogin, WebUser
-from nh_mcp.domain import Market, UserId
+from nh_mcp.domain import MARKET_NAMES, Market, UserId
 from nh_mcp.keys.service import KeyNotAccepted, KeyStore, KeySummary
 from nh_mcp.nh.client import Credentials
 
@@ -25,7 +25,6 @@ OPTION_SELL_PATH = "/keys/option-sell"
 # 모델 파일 화면(nh_mcp.models.page.MODELS_PATH). keys는 models를 import하지 않는다.
 MODELS_PATH = "/models"
 DELETE_PATH = "/keys/delete"
-MARKET_NAMES: dict[Market, str] = {"domestic": "국내", "overseas": "해외"}
 RESULTS = {
     "registered": "키를 등록했습니다.",
     "deleted": "등록한 키를 모두 지웠습니다.",

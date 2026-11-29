@@ -18,6 +18,10 @@ from nh_mcp.store import nh_keys
 class KeyNotRegistered(Exception):
     """이 사용자는 이 시장의 NH 키를 등록하지 않았다."""
 
+    def __init__(self, market: Market) -> None:
+        super().__init__(market)
+        self.market: Market = market
+
 
 class ClientPool:
     def __init__(

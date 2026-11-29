@@ -217,10 +217,11 @@ def unsettled(
     return [_row(row) for row in rows]
 
 
-def bound_order_numbers(conn: sqlite3.Connection, user_id: UserId) -> set[str]:
-    """이 서버의 주문 행에 이미 묶인 NH 주문번호."""
+def bound_order_numbers(conn: sqlite3.Connection, user_id: UserId, market: Market) -> set[str]:
+    """이 서버의 그 시장 주문 행에 이미 묶인 NH 주문번호. 국내와 해외는 번호를 따로 매긴다."""
     rows = conn.execute(
-        "SELECT nh_order_no FROM orders WHERE user_id = ? AND nh_order_no IS NOT NULL",
-        (user_id,),
+        "SELECT nh_order_no FROM orders WHERE user_id = ? AND market = ? "
+        "AND nh_order_no IS NOT NULL",
+        (user_id, market),
     ).fetchall()
     return {str(row[0]) for row in rows}

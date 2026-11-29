@@ -14,6 +14,8 @@ KST = timezone(timedelta(hours=9))
 type Env = Literal["demo"]
 
 type Market = Literal["domestic", "overseas"]
+# 사람이 보는 화면과 승인 문구의 시장 이름.
+MARKET_NAMES: Mapping[Market, str] = {"domestic": "국내", "overseas": "해외"}
 
 # 로그인한 사용자. 키, 한도, 주문, 전략은 모두 이 값으로 나뉜다.
 UserId = NewType("UserId", int)
@@ -264,6 +266,19 @@ class AccountState:
     open_orders: list[Order]
     as_of: datetime
     complete: bool
+
+
+# 사람이 읽는 금액의 단위. 계좌 통화(`AccountState.currency`, 국내 KRW·해외 USD)로 고른다.
+CURRENCY_UNITS: Mapping[str, str] = {"KRW": "원", "USD": "달러"}
+
+
+def money(amount: Decimal, currency: str) -> str:
+    """금액 문구. 지수 표기 없이 쓰고 단위를 붙인다(`1000000원`, `500달러`). 표에 없는 통화는
+    코드를 띄어 붙인다(`500 EUR`). 단위에 따라 조사가 달라지므로 금액 바로 뒤에는 `에`, `.`, `)`처럼
+    받침과 상관없는 것만 온다."""
+    unit = CURRENCY_UNITS.get(currency)
+    text = format(amount, "f")
+    return text + unit if unit is not None else f"{text} {currency}"
 
 
 type OrderType = Literal["limit", "market"]
@@ -818,7 +833,8 @@ class ScopeInput:
 
     contract는 주문 검사가 리스크 규칙에 넘긴 그 종목이다(상한가는 오늘 시세와 마스터 중 큰 값).
     옵션인지와 이번 주문의 프리미엄을 여기서 읽는다. combo는 묶음의 다리일 때 그 묶음이고 한 종목
-    주문은 None이다(`RiskInput.combo`와 같다).
+    주문은 None이다(`RiskInput.combo`와 같다). currency는 금액 문구의 통화(계좌 통화)다. 자동
+    실행은 국내뿐이라 빼면 원이다.
     """
 
     run: RunSnapshot
@@ -827,6 +843,7 @@ class ScopeInput:
     now: datetime
     contract: Contract
     combo: ComboContext | None = None
+    currency: str = "KRW"
 
 
 @dataclass(frozen=True)

@@ -8,12 +8,13 @@ from decimal import Decimal
 import pytest
 from fakes import T0, Clock
 
-from nh_mcp.domain import OptionLimits, RiskLimits, TokenPurpose, UserId
-from nh_mcp.services.limits import LimitPlan, LimitService
+from nh_mcp.domain import Market, OptionLimits, RiskLimits, TokenPurpose, UserId
+from nh_mcp.services.limits import LimitPlan, LimitService, PendingLimits
 from nh_mcp.store import confirm_tokens, db, limits, users
 from nh_mcp.store.confirm_tokens import NewToken
 
 BASE = "http://localhost:8000/limits/approve"
+CURRENCIES: dict[Market, str] = {"domestic": "KRW", "overseas": "USD"}
 CURRENT = RiskLimits(Decimal("100000"), 3, 2)
 LOWER = RiskLimits(Decimal("50000"), 3, 2)
 HIGHER = RiskLimits(Decimal("50000"), 5, 2)
@@ -26,7 +27,7 @@ class Setup:
     def __init__(self) -> None:
         self.conn: sqlite3.Connection = db.connect(":memory:")
         self.clock = Clock()
-        self.service = LimitService(self.conn, self.clock, BASE)
+        self.service = LimitService(self.conn, self.clock, BASE, CURRENCIES)
         self.user: UserId = users.get_or_create(self.conn, "sub-a", "a@example.com", T0)
         self.other_user: UserId = users.get_or_create(self.conn, "sub-b", "b@example.com", T0)
 
@@ -62,7 +63,7 @@ def test_first_time_message_says_none_for_current_values() -> None:
     plan = Setup().service.plan(Setup().user, "domestic", CURRENT)
 
     assert plan.message == (
-        "한도를 바꿉니다. 하루 손실 없음→100000원, 종목별 최대 없음→3계약, "
+        "국내 한도를 바꿉니다. 하루 손실 없음→100000원, 종목별 최대 없음→3계약, "
         "1회 최대 없음→2계약. 승인할까요?"
     )
 
@@ -74,7 +75,7 @@ def test_message_shows_current_and_new_values() -> None:
     plan = s.service.plan(s.user, "domestic", HIGHER)
 
     assert plan.message == (
-        "한도를 바꿉니다. 하루 손실 100000→50000원, 종목별 최대 3→5계약, "
+        "국내 한도를 바꿉니다. 하루 손실 100000→50000원, 종목별 최대 3→5계약, "
         "1회 최대 2→2계약. 승인할까요?"
     )
 
@@ -202,7 +203,7 @@ def test_message_shows_option_limits_when_either_side_has_them() -> None:
     )
 
     assert plan.message == (
-        "한도를 바꿉니다. 하루 손실 100000→100000원, 종목별 최대 3→3계약, "
+        "국내 한도를 바꿉니다. 하루 손실 100000→100000원, 종목별 최대 3→3계약, "
         "1회 최대 2→2계약, 옵션 하루 프리미엄 500000원→700000원, 옵션 전체 최대 10계약→8계약, "
         "옵션 매도 최대 2계약→0계약. 승인할까요?"
     )
@@ -269,7 +270,7 @@ def test_link_payload_holds_option_limits_as_strings_and_counts() -> None:
         "max_short": 2,
         "max_combo_loss": None,
     }
-    assert s.service.pending(s.user, token) == (CURRENT, WITH_OPTIONS)
+    assert s.service.pending(s.user, token) == PendingLimits("domestic", CURRENT, WITH_OPTIONS)
 
 
 def test_first_time_link_payload_has_null_current() -> None:
@@ -287,8 +288,8 @@ def test_pending_shows_the_change_without_consuming_the_token() -> None:
     s.seed(CURRENT)
     token = s.link_token(s.service.plan(s.user, "domestic", HIGHER))
 
-    assert s.service.pending(s.user, token) == (CURRENT, HIGHER)
-    assert s.service.pending(s.user, token) == (CURRENT, HIGHER)
+    assert s.service.pending(s.user, token) == PendingLimits("domestic", CURRENT, HIGHER)
+    assert s.service.pending(s.user, token) == PendingLimits("domestic", CURRENT, HIGHER)
     assert s.stored() == CURRENT
 
 
@@ -591,6 +592,6 @@ def test_link_payload_from_before_the_combo_limit_reads_it_as_none() -> None:
         s.conn, NewToken(s.user, "limits", payload), T0, timedelta(minutes=10)
     )
 
-    assert s.service.pending(s.user, token) == (CURRENT, WITH_OPTIONS)
+    assert s.service.pending(s.user, token) == PendingLimits("domestic", CURRENT, WITH_OPTIONS)
     assert s.service.approve_link(s.user, token) == "applied"
     assert s.stored() == WITH_OPTIONS

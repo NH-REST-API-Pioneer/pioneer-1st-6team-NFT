@@ -140,7 +140,7 @@ class Bench:
         self.mcp.add_middleware(FeatureGate(ctx, partial(features.enabled, self.conn)))
         register_strategy_tools(self.mcp, ctx, self.strategies, limiter)
         sources = Sources(
-            QueryService(domestic),
+            QueryService({"domestic": domestic}),
             DomesticProducts(rig.pool, timer),
             self.models,
             lambda: rig.recorder.store,

@@ -16,6 +16,7 @@ from nh_mcp.domain import (
     Side,
     Unbounded,
     classify,
+    money,
 )
 from nh_mcp.guard.risk import LIMITS_NOT_SET, OPTION_SELL_OFF, OPTIONS_OFF, Block
 
@@ -128,12 +129,17 @@ def leg_limit_price(
 
 
 def evaluate_combo(
-    combo: ComboPlan | None, limits: RiskLimits | None, options_enabled: bool, option_sell: bool
+    combo: ComboPlan | None,
+    limits: RiskLimits | None,
+    options_enabled: bool,
+    option_sell: bool,
+    currency: str = "KRW",
 ) -> Block | None:
     """묶음 전체 규칙 1~5(`docs/options.md` "묶음 규칙"). 싼 것부터 보고 첫 차단에서 멈춘다.
 
     combo는 `plan`의 결과(표에 없는 구조면 None)다. 6번(다리별 한 종목 규칙을 앞 다리가 모두
-    체결됐다고 본 계좌로 차례로)은 서비스가 다리마다 `evaluate`를 불러 지난다.
+    체결됐다고 본 계좌로 차례로)은 서비스가 다리마다 `evaluate`를 불러 지난다. currency는 금액
+    문구의 통화(계좌 통화)다. 묶음은 국내 옵션뿐이라 빼면 원이다.
     """
     if not options_enabled:
         return (
@@ -150,10 +156,10 @@ def evaluate_combo(
     options = None if limits is None else limits.options
     if options is None or options.max_combo_loss is None:
         return LIMITS_NOT_SET, "묶음 최대 손실 한도가 설정되지 않아 묶음 주문은 할 수 없습니다."
-    return _check_loss(combo.max_loss, options.max_combo_loss, option_sell)
+    return _check_loss(combo.max_loss, options.max_combo_loss, option_sell, currency)
 
 
-def _check_loss(loss: MaxLoss, ceiling: Decimal, option_sell: bool) -> Block | None:
+def _check_loss(loss: MaxLoss, ceiling: Decimal, option_sell: bool, currency: str) -> Block | None:
     """규칙 4·5. 한정되지 않는 묶음은 손실 한도 대신 "옵션 매도" 스위치를 본다."""
     if isinstance(loss, Unbounded):
         if option_sell:
@@ -168,5 +174,6 @@ def _check_loss(loss: MaxLoss, ceiling: Decimal, option_sell: bool) -> Block | N
         return None
     return (
         COMBO_LOSS_LIMIT,
-        f"묶음 최대 손실 {loss:f}원이 묶음 최대 손실 한도 {ceiling:f}원을 넘습니다.",
+        f"묶음 최대 손실({money(loss, currency)})이 "
+        f"묶음 최대 손실 한도({money(ceiling, currency)})를 넘습니다.",
     )

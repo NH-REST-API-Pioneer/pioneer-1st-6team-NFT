@@ -1,0 +1,27 @@
+{
+  "path": "/trade/v1/overseas/product-expiry",
+  "request": {
+    "nxt_key": "",
+    "rem_dy": "99999",
+    "sym": "ESZ26",
+    "fut_opt_div_cd": ""
+  },
+  "status": 200,
+  "body": {
+    "nxt_key": "",
+    "Occurs1": [
+      {
+        "occurs1_sym": "ESZ26",
+        "occurs1_lst_sett_dt": "20261218",
+        "occurs1_exch_cd": "CME",
+        "occurs1_exp_dt": "20261218",
+        "occurs1_sett_nm": "현금",
+        "occurs1_rem_dy": "000018",
+        "occurs1_fst_ntf_dt": "20261218",
+        "occurs1_prd_cd": "ES",
+        "occurs1_sym_nm": "미니 S&P 500"
+      }
+    ],
+    "nrec": "0001"
+  }
+}

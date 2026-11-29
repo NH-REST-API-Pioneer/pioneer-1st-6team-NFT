@@ -419,14 +419,14 @@ def check_settings(max_position: int, fee_per_fill: Decimal) -> str | None:
     return None
 
 
-async def futures(queries: QueryService, streams: Streams) -> list[Contract]:
+async def futures(queries: QueryService, user_id: UserId, streams: Streams) -> list[Contract]:
     """흐름의 종목을 종목 마스터에서 찾는다(종목코드 순).
 
     없으면 UnknownSymbol(모르면 막는다), 국내 선물이 아니면 StrategyInvalid.
     """
     contracts: list[Contract] = []
     for symbol in sorted(streams):
-        contract = await queries.contract(symbol)
+        contract = await queries.contract(user_id, "domestic", symbol)
         if contract.kind != "future":
             raise StrategyInvalid(f"{NOT_FUTURE} (선물이 아닌 종목: {symbol})")
         contracts.append(contract)
@@ -987,7 +987,7 @@ class BacktestService:
             if options is None
             else await resolve_options(self._options, user_id, options, streams, DATA_OPTIONS)
         )
-        contracts = await futures(self._queries, streams)
+        contracts = await futures(self._queries, user_id, streams)
         symbols = [c.symbol for c in picked]
         declared = with_option_streams(streams, symbols)
         return Declared(declared, [*contracts, *picked], frozenset(symbols))
@@ -1027,8 +1027,9 @@ class BacktestService:
                 interval = BAR_STREAMS.get(name)
                 if interval is None:
                     continue
+                contract = await self._queries.contract(user_id, "domestic", symbol)
                 fetched[(symbol, interval)] = await self._queries.candle_series(
-                    user_id, symbol, interval, period, MAX_BARS
+                    user_id, contract, interval, period, MAX_BARS
                 )
         return fetched
 

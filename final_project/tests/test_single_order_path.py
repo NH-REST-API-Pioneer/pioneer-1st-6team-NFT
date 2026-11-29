@@ -10,7 +10,9 @@
   보내기(`ComboService._send`), 자동 묶음 `ComboService.place_run`(M7b, 사람 승인 2026-11-28)은
   실행 중인 전략의 묶음 내기(`RunTask._combo`)다. 자동 묶음 되돌리기는 `place_auto`(정리 주문)다.
 - 취소를 보내는 `send_cancel`을 쓰는 곳은 `OrderService.cancel` 하나.
-- NH 주문·취소 경로 상수(`ORDER`, `CANCEL`)를 읽는 곳은 `send_order`·`send_cancel` 안뿐.
+- NH 주문·취소 경로 상수(`ORDER`, `CANCEL`)를 읽는 곳은 `send_order`·`send_cancel` 안뿐. 국내는
+  신규 `ORDER`·취소 `CANCEL`이 따로이고, 해외는 신규·취소가 `ORDER` 하나다(`markets/overseas.py`,
+  M8 사람 승인 2026-11-29, 설계 12절 B).
 
 속성 호출만 세면 `f = market.send_order` 같은 우회를 놓치므로 이름을 읽는 곳을 모두 센다.
 """
@@ -98,27 +100,34 @@ def test_send_cancel_is_used_only_in_cancel() -> None:
     assert uses("send_cancel")["send_cancel"] == [("services/orders.py", "OrderService.cancel")]
 
 
-def test_the_nh_order_and_cancel_paths_are_read_only_by_the_two_senders() -> None:
+def test_the_nh_order_and_cancel_paths_are_read_only_by_the_senders() -> None:
     found = uses("ORDER", "CANCEL")
 
-    assert found["ORDER"] == [("markets/domestic.py", "DomesticMarket.send_order")]
+    assert found["ORDER"] == [
+        ("markets/domestic.py", "DomesticMarket.send_order"),
+        ("markets/overseas.py", "OverseasMarket.send_order"),
+        ("markets/overseas.py", "OverseasMarket.send_cancel"),
+    ]
     assert found["CANCEL"] == [("markets/domestic.py", "DomesticMarket.send_cancel")]
 
 
 def test_the_scan_catches_a_second_caller(tmp_path: Path) -> None:
     """검사 자체가 무는지: 다른 파일에서 부르거나 이름을 빼 두면 잡힌다."""
     (tmp_path / "sneaky.py").write_text(
-        "async def go(market, service):\n"
+        "from nh_mcp.markets.overseas import ORDER\n"
+        "async def go(market, service, client):\n"
         "    send = market.send_order\n"
         "    await getattr(market, 'send_cancel')(1, 2)\n"
-        "    await service._submit(1, 2, {}, 0, run_id=None)\n",
+        "    await service._submit(1, 2, {}, 0, run_id=None)\n"
+        "    await client.post(ORDER, {})\n",
         encoding="utf-8",
     )
 
-    found = uses("send_order", "send_cancel", "_submit", root=tmp_path)
+    found = uses("send_order", "send_cancel", "_submit", "ORDER", root=tmp_path)
 
     assert found == {
         "send_order": [("sneaky.py", "go")],
         "send_cancel": [("sneaky.py", "go")],
         "_submit": [("sneaky.py", "go")],
+        "ORDER": [("sneaky.py", "<module>"), ("sneaky.py", "go")],
     }

@@ -149,8 +149,22 @@ def test_bound_order_numbers_are_per_user() -> None:
     orders.update(conn, user_a, first, Outcome("ACCEPTED", nh_order_no="0000123"), NOW)
     orders.update(conn, user_b, theirs, Outcome("ACCEPTED", nh_order_no="0000999"), NOW)
 
-    assert orders.bound_order_numbers(conn, user_a) == {"0000123"}
-    assert orders.bound_order_numbers(conn, user_b) == {"0000999"}
+    assert orders.bound_order_numbers(conn, user_a, "domestic") == {"0000123"}
+    assert orders.bound_order_numbers(conn, user_b, "domestic") == {"0000999"}
+
+
+def test_bound_order_numbers_are_per_market() -> None:
+    """국내와 해외는 주문번호를 따로 매겨 같은 번호가 날 수 있다."""
+    conn = db.connect(":memory:")
+    user_a, _ = two_users(conn)
+    overseas_buy = OrderRequest("overseas", "ESZ26", "buy", "limit", 1, Decimal("6800.25"))
+    home = orders.insert_submitted(conn, user_a, LIMIT_BUY, NOW)
+    abroad = orders.insert_submitted(conn, user_a, overseas_buy, NOW)
+    orders.update(conn, user_a, home, Outcome("ACCEPTED", nh_order_no="0000000477"), NOW)
+    orders.update(conn, user_a, abroad, Outcome("ACCEPTED", nh_order_no="0000000481"), NOW)
+
+    assert orders.bound_order_numbers(conn, user_a, "domestic") == {"0000000477"}
+    assert orders.bound_order_numbers(conn, user_a, "overseas") == {"0000000481"}
 
 
 def test_update_says_whether_a_row_changed() -> None:

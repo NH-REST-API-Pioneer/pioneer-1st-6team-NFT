@@ -25,6 +25,7 @@ from nh_mcp.domain import (
     RiskLimits,
     SeriesCount,
     Unbounded,
+    money,
 )
 from nh_mcp.guard.env import orders_allowed
 
@@ -305,11 +306,12 @@ def _check_premium(
     total = book.premium_spent + book.premium_pending + cost
     if total <= limits.premium_daily:
         return None
+    currency = inp.account.currency
     return (
         PREMIUM_LIMIT,
-        f"하루 옵션 프리미엄 한도 {_plain(limits.premium_daily)}원을 넘습니다. "
+        f"하루 옵션 프리미엄 한도({money(limits.premium_daily, currency)})를 넘습니다. "
         f"오늘 체결 {_plain(book.premium_spent)} + 미체결 매수 {_plain(book.premium_pending)} + "
-        f"이번 주문 {_plain(cost)} = {_plain(total)}원.",
+        f"이번 주문 {_plain(cost)} = {money(total, currency)}.",
     )
 
 
@@ -393,7 +395,8 @@ def _check_daily_loss(inp: RiskInput, limits: RiskLimits) -> Block | None:
         return DAILY_LOSS, "오늘 손익을 확인할 수 없어 포지션을 늘리는 주문은 막습니다."
     if realized + unrealized > -limits.daily_loss:
         return None
-    return DAILY_LOSS, f"일일 손실 한도 {_plain(limits.daily_loss)}원에 닿았습니다."
+    cap = money(limits.daily_loss, inp.account.currency)
+    return DAILY_LOSS, f"일일 손실 한도 {cap}에 닿았습니다."
 
 
 def _check_margin(inp: RiskInput) -> Block | None:

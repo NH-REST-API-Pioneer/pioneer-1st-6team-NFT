@@ -20,6 +20,7 @@ from nh_mcp.domain import (
     Contract,
     FillCondition,
     JsonValue,
+    Market,
     Order,
     OrderError,
     OrderRequest,
@@ -448,7 +449,7 @@ def _ack(body: JsonObject) -> Ack:
     return ack
 
 
-class _Pages:
+class Pages:
     """nxt_key를 따라 다음 페이지를 받는다. 부르는 쪽이 멈출 수 있게 한 페이지씩 내준다.
 
     키가 비거나 `nxt_data_yn`이 N이거나 행이 없으면 끝까지 받은 것이다(`complete`가 True).
@@ -481,7 +482,7 @@ class _Pages:
 
 
 class DomesticMarket:
-    name = "domestic"
+    name: Market = "domestic"
     currency = "KRW"
 
     def __init__(self, pool: ClientPool, master: DomesticMaster, clock: Clock) -> None:
@@ -489,7 +490,8 @@ class DomesticMarket:
         self._master = master
         self._clock = clock
 
-    async def contract(self, symbol: str) -> Contract | None:
+    async def contract(self, user_id: UserId, symbol: str) -> Contract | None:
+        """국내 종목 마스터는 사용자와 무관하다(user_id는 쓰지 않는다)."""
         return await self._master.find(symbol)
 
     async def quote(self, user_id: UserId, symbol: str) -> Quote:
@@ -516,7 +518,7 @@ class DomesticMarket:
         client = await self._pool.client_for(user_id, "domestic")
         now = self._clock()
         deposit = await client.post(DEPOSIT, {"biz_dt": now.astimezone(KST).strftime("%Y%m%d")})
-        interest = _Pages(client, OPEN_INTEREST, {"nxt_key": ""})
+        interest = Pages(client, OPEN_INTEREST, {"nxt_key": ""})
         held = [body async for body in interest]
         history = {
             "trd_div": EVERY,
@@ -525,7 +527,7 @@ class DomesticMarket:
             "ord_div_cd": EVERY,
             "nxt_key": "",
         }
-        resting = _Pages(client, ORDER_HISTORY, history)
+        resting = Pages(client, ORDER_HISTORY, history)
         waiting = [body async for body in resting]
         positions = [p for body in held for p in parse_positions(body)]
         fut, opt = _dec(deposit, "fut_rez_pl_amt"), _dec(deposit, "opt_rez_pl_amt")
@@ -549,7 +551,7 @@ class DomesticMarket:
         client = await self._pool.client_for(user_id, "domestic")
         orders = [
             o
-            async for body in _Pages(client, ORDER_HISTORY, ALL_HISTORY)
+            async for body in Pages(client, ORDER_HISTORY, ALL_HISTORY)
             for o in parse_orders(body)
         ]
         errors_payload: JsonObject = {
@@ -559,7 +561,7 @@ class DomesticMarket:
         }
         errors = [
             e
-            async for body in _Pages(client, ORDER_ERROR, errors_payload)
+            async for body in Pages(client, ORDER_ERROR, errors_payload)
             for e in parse_order_errors(body)
         ]
         return orders, errors
@@ -569,14 +571,14 @@ class DomesticMarket:
         client = await self._pool.client_for(user_id, "domestic")
         return [
             row
-            async for body in _Pages(client, ORDER_HISTORY, ALL_HISTORY)
+            async for body in Pages(client, ORDER_HISTORY, ALL_HISTORY)
             for row in parse_order_rows(body)
         ]
 
     async def todays_fills(self, user_id: UserId) -> list[Fill] | None:
         """오늘 체결이 있는 주문 행 전체. 읽지 못한 행이 있거나 끝 쪽까지 받지 못하면 None."""
         client = await self._pool.client_for(user_id, "domestic")
-        pages = _Pages(client, ORDER_HISTORY, TODAY_FILLS)
+        pages = Pages(client, ORDER_HISTORY, TODAY_FILLS)
         parsed = [parse_fills(body) async for body in pages]
         if not pages.complete:
             return None

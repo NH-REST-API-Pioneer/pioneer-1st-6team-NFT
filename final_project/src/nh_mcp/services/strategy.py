@@ -463,7 +463,7 @@ class StrategyService:
     ) -> None:
         self._conn = conn
         self._clock = clock
-        self._queries = QueryService(sources.domestic)
+        self._queries = QueryService({"domestic": sources.domestic})
         self._models = sources.models
         self._options = sources.options
         self._runs = runs
@@ -531,7 +531,7 @@ class StrategyService:
         if problem is not None:
             raise StrategyInvalid(problem)
         picked = await self._free_options(user_id, request.options, request.streams)
-        contracts = await futures(self._queries, request.streams)
+        contracts = await futures(self._queries, user_id, request.streams)
         limit = limits.get(self._conn, user_id, "domestic")
         if limit is None or (scope.options is not None and limit.options is None):
             raise LimitsNotSet()

@@ -151,7 +151,7 @@ class RecordingService:
         if subs:
             if "domestic" not in nh_keys.registered_markets(self.conn, user_id):
                 raise KeyMissing("domestic")
-            await self._check_futures({sub.symbol for sub in subs})
+            await self._check_futures(user_id, {sub.symbol for sub in subs})
         try:
             desired = await self.recorder.set_recording(user_id, subs)
         except TooManySubscriptions as exc:
@@ -205,10 +205,10 @@ class RecordingService:
             "bars": BARS,
         }
 
-    async def _check_futures(self, symbols: Iterable[str]) -> None:
+    async def _check_futures(self, user_id: UserId, symbols: Iterable[str]) -> None:
         for symbol in sorted(symbols):
             try:
-                contract = await self.queries.contract(symbol)
+                contract = await self.queries.contract(user_id, "domestic", symbol)
             except UnknownSymbol:
                 raise RecordingInvalid(
                     f"{symbol}: 종목 마스터에 없는 종목코드입니다. search_symbol 결과의 코드만 "

@@ -9,9 +9,10 @@
   다리는 승인 범위 규칙도 지난다(사람 승인은 `start_strategy` 한 번). 보내기 직전에 그 실행이 아직
   묶음을 쥐고 있고 다리 주문이 실행이 본 그대로인지 잠금 안에서 확인한다(`LegClaim`).
 - 취소를 보내는 곳은 `cancel` 하나다. 전략은 `cancel_run_order`로 자기 주문만 취소한다.
-- 응답을 받지 못한 주문(시간 초과, HTTP 5xx·408)은 `UNKNOWN`으로 두고 다시 보내지 않는다.
-  오늘 주문 내역과 맞춰 보아 하나로 정해질 때만 주문번호를 붙인다. 그 종목에 `UNKNOWN`이
-  남으면 늘리는 주문은 막는다. 잠금 안에서 보이는 `SUBMITTED`(전송 중에 멈춘 행)도 똑같이 다룬다.
+- 응답을 받지 못한 주문(시간 초과, HTTP 5xx·408, 해외는 `err_cd` 없는 응답)은 `UNKNOWN`으로 두고
+  다시 보내지 않는다. 그 행의 시장 오늘 주문 내역과 맞춰 보아 하나로 정해질 때만 주문번호를
+  붙인다. 그 종목에 `UNKNOWN`이 남으면 늘리는 주문은 막는다. 잠금 안에서 보이는
+  `SUBMITTED`(전송 중에 멈춘 행)도 똑같이 다룬다.
 - 같은 사용자의 미리보기·주문·대조는 사용자별 잠금으로 하나씩 처리한다. 승인 창은 잠금 밖이다.
 - 옵션(콜·풋) 주문은 `_check`가 옵션 장부(`OptionBook`)와 "옵션"·"옵션 매도" 스위치를 더 넘긴다.
   미리보기와 승인 창에는 새 매수·새 매도·청산과 매수 프리미엄을 보여 주고, 주문 직전 재검사에서
@@ -32,12 +33,14 @@ from typing import Literal, cast
 from nh_mcp.config import ENV
 from nh_mcp.domain import (
     KST,
+    MARKET_NAMES,
     OPTION_KINDS,
     AccountState,
     Clock,
     ComboContext,
     Contract,
     JsonValue,
+    Market,
     OptionBook,
     OptionSeries,
     Order,
@@ -66,9 +69,9 @@ from nh_mcp.guard.risk import (
     premium,
 )
 from nh_mcp.guard.strategy_scope import evaluate_scope, net_position
-from nh_mcp.markets.domestic import Ack, DomesticMarket, Fill, NHOrderState, NoSuchSymbol, OrderRow
+from nh_mcp.markets.base import MarketModule, Markets, ProductRules
+from nh_mcp.markets.domestic import Ack, Fill, NHOrderState, NoSuchSymbol, OrderRow
 from nh_mcp.markets.domestic_master import MasterUnavailable
-from nh_mcp.markets.domestic_products import DomesticProducts
 from nh_mcp.nh.client import NHError, Rejected
 from nh_mcp.nh.clients import KeyNotRegistered
 from nh_mcp.nh.limits import UnknownApi
@@ -329,11 +332,11 @@ def _parse(payload: str) -> _Ticket | None:
         return None
     if values is None:
         return None
-    symbol, name, quantity = values.get("symbol"), values.get("name"), values.get("quantity")
-    side, kind = values.get("side"), values.get("type")
+    market, symbol, name = values.get("market"), values.get("symbol"), values.get("name")
+    side, kind, quantity = values.get("side"), values.get("type"), values.get("quantity")
     warnings = _strings(values.get("warnings"))
     if (
-        values.get("market") != "domestic"
+        market not in ("domestic", "overseas")
         or not isinstance(symbol, str)
         or not isinstance(name, str)
         or type(quantity) is not int
@@ -343,7 +346,7 @@ def _parse(payload: str) -> _Ticket | None:
     ):
         return None
     order = OrderRequest(
-        "domestic",
+        "domestic" if market == "domestic" else "overseas",
         symbol,
         "buy" if side == "buy" else "sell",
         "limit" if kind == "limit" else "market",
@@ -389,8 +392,9 @@ def _message(ticket: _Ticket) -> str:
     order = ticket.order
     price = "" if order.price is None else f", 가격 {_plain(order.price)}"
     lines = [
-        f"모의 계좌에 주문을 냅니다. {ticket.contract_name}({order.symbol}) "
-        f"{SIDE_NAMES[order.side]} {TYPE_NAMES[order.type]} {order.quantity}계약{price}."
+        f"{MARKET_NAMES[order.market]} 모의 계좌에 주문을 냅니다. "
+        f"{ticket.contract_name}({order.symbol}) {SIDE_NAMES[order.side]} "
+        f"{TYPE_NAMES[order.type]} {order.quantity}계약{price}."
     ]
     if ticket.option is not None:
         lines.append(_option_line(order, ticket.option))
@@ -590,16 +594,16 @@ class OrderService:
         self,
         conn: sqlite3.Connection,
         clock: Clock,
-        domestic: DomesticMarket,
-        products: DomesticProducts,
+        markets: Markets,
+        products: Mapping[Market, ProductRules],
         orders_enabled: bool,
     ) -> None:
         self._conn = conn
         self._clock = clock
-        self._domestic = domestic
+        self._markets = markets
         self._products = products
         self._orders_enabled = orders_enabled
-        self._holdings = HoldingService(conn, domestic)
+        self._holdings = HoldingService(conn, markets)
         self._locks: dict[UserId, asyncio.Lock] = {}
 
     async def preview(self, user_id: UserId, order: OrderRequest) -> Preview:
@@ -693,7 +697,11 @@ class OrderService:
             try:
                 contract, decision, account = await self._check(user_id, order)
                 position = net_position(account.positions, order.symbol)
-                scope = evaluate_scope(ScopeInput(run, order, position, self._clock(), contract))
+                scope = evaluate_scope(
+                    ScopeInput(
+                        run, order, position, self._clock(), contract, currency=account.currency
+                    )
+                )
                 if scope.rule is not None:
                     raise RiskBlocked(scope.rule, scope.message)
             except Exception as exc:
@@ -771,7 +779,9 @@ class OrderService:
                     position = net_position(account.positions, order.symbol)
                     now = self._clock()
                     scope = evaluate_scope(
-                        ScopeInput(approved, order, position, now, contract, combo)
+                        ScopeInput(
+                            approved, order, position, now, contract, combo, account.currency
+                        )
                     )
                     if scope.rule is not None:
                         raise RiskBlocked(scope.rule, scope.message)
@@ -813,20 +823,24 @@ class OrderService:
             }
             self._audit(user_id, "order.cancel", refused, time.perf_counter_ns())
             raise NotRunOrder(order_id)
-        return await self.cancel(user_id, row.nh_order_no)
+        return await self.cancel(user_id, row.nh_order_no, row.market)
 
-    async def cancel(self, user_id: UserId, order_no: str) -> Ack:
-        """오늘 주문 내역에서 그 주문을 찾아 남은 수량 전부를 취소한다. 확인 토큰은 없다."""
+    async def cancel(self, user_id: UserId, order_no: str, market: Market = "domestic") -> Ack:
+        """그 시장의 오늘 주문 내역에서 그 주문을 찾아 남은 수량 전부를 취소한다. 확인 토큰은 없다.
+
+        국내와 해외는 주문번호를 따로 매기므로 시장을 받는다. 전략의 취소는 주문 행의 시장이다.
+        """
         self._require_enabled()
         started = time.perf_counter_ns()
-        detail: dict[str, JsonValue] = {"order_no": order_no}
+        detail: dict[str, JsonValue] = {"order_no": order_no, "market": market}
         try:
-            target = await self._cancellable(user_id, order_no)
+            module = self._market(market)
+            target = await self._cancellable(user_id, module, order_no)
         except Exception as exc:
             self._audit(user_id, "order.cancel", detail | failure(exc), started)
             raise
         try:
-            ack = await self._domestic.send_cancel(user_id, target)
+            ack = await module.send_cancel(user_id, target)
         except Rejected as exc:
             if _undecided(exc):
                 self._audit(user_id, "order.cancel", detail | {"outcome": "unknown"}, started)
@@ -856,12 +870,14 @@ class OrderService:
 
         사용자 프리미엄 규칙(`_option_book`)이 걸린 시장가 옵션 매수를 세는 값과 같다. 실행기가
         `RunSnapshot.premium_today`를 셀 때 부른다. 종목이나 시세를 읽지 못하면 None이다.
+        옵션은 국내에만 있다.
         """
+        market = self._market("domestic")
         try:
-            master = await self._domestic.contract(symbol)
+            master = await market.contract(user_id, symbol)
         except MasterUnavailable:
             return None
-        quote = None if master is None else await self._quote(user_id, symbol, {})
+        quote = None if master is None else await self._quote(user_id, market, symbol, {})
         if master is None or quote is None:
             return None
         return _todays_limit(master, quote).upper_limit
@@ -873,6 +889,13 @@ class OrderService:
         if lock is None:
             lock = self._locks[user_id] = asyncio.Lock()
         return lock
+
+    def _market(self, market: Market) -> MarketModule:
+        """요청 시장의 모듈. 연결하지 않은 시장의 주문은 지금처럼 주문 형식으로 막는다."""
+        module = self._markets.get(market)
+        if module is None:
+            raise RiskBlocked(ORDER_FORMAT, "국내(domestic) 선물과 옵션만 주문할 수 있습니다.")
+        return module
 
     def _require_enabled(self) -> None:
         if not orders_allowed(ENV, self._orders_enabled):
@@ -905,23 +928,27 @@ class OrderService:
 
         돌려주는 계좌는 다 읽은 것이다(못 읽은 행이 있으면 `account_unknown`으로 막힌다).
         """
-        if order.market != "domestic":
-            raise RiskBlocked(ORDER_FORMAT, "국내(domestic) 선물과 옵션만 주문할 수 있습니다.")
-        await self._reconcile(user_id, tolerate_failure=True)
+        market = self._market(order.market)
+        await self._reconcile(user_id, order.market, tolerate_failure=True)
         # 이 검사에서 읽은 시세. 시장가 주문과 시장가 미체결 옵션 매수의 종목마다 한 번만 읽는다.
         quotes: dict[str, Quote | None] = {}
-        master = await self._contract(order.symbol)
-        live = await self._quote(user_id, order.symbol, quotes) if order.type == "market" else None
+        master = await self._contract(user_id, market, order.symbol)
+        live = (
+            await self._quote(user_id, market, order.symbol, quotes)
+            if order.type == "market"
+            else None
+        )
         contract = _todays_limit(master, live)
-        rules = await self._products.rules_for(user_id, contract)
+        source = self._products.get(order.market)
+        rules = None if source is None else await source.rules_for(user_id, contract)
         user_limits = limits.get(self._conn, user_id, order.market)
         # 계좌를 읽지 못하면 규칙을 돌리지 않는다(Unavailable 등으로 바로 끝난다).
-        account = await call_nh(self._domestic.account(user_id))
+        account = await call_nh(market.account(user_id))
         # 옵션 보유 기록을 맞춘다(다 읽은 계좌일 때만). 막히는 주문의 점검에서도 맞춘다.
         await self._holdings.record(user_id, account)
         if assumed is not None:
             account = _assume_filled(account, assumed)
-        orderable = await self._orderable(user_id, order, live)
+        orderable = await self._orderable(user_id, market, order, live)
         option = contract.kind in OPTION_KINDS
         decision = evaluate(
             RiskInput(
@@ -936,7 +963,9 @@ class OrderService:
                 options_enabled=features.enabled(self._conn, user_id, "options"),
                 option_sell=features.enabled(self._conn, user_id, "option_sell"),
                 option_book=(
-                    await self._option_book(user_id, account, quotes, assumed) if option else None
+                    await self._option_book(user_id, market, account, quotes, assumed)
+                    if option
+                    else None
                 ),
                 combo=combo,
             )
@@ -947,9 +976,10 @@ class OrderService:
             raise UnknownState(UNKNOWN_HELD)
         return contract, decision, account
 
-    async def _contract(self, symbol: str) -> Contract:
+    async def _contract(self, user_id: UserId, market: MarketModule, symbol: str) -> Contract:
+        """해외 종목 정보는 NH에 물어 받으므로 NH 예외도 서비스 예외로 바꾼다(`call_nh`)."""
         try:
-            contract = await self._domestic.contract(symbol)
+            contract = await call_nh(market.contract(user_id, symbol))
         except MasterUnavailable:
             raise Unavailable() from None
         if contract is None:
@@ -957,18 +987,22 @@ class OrderService:
         return contract
 
     async def _quote(
-        self, user_id: UserId, symbol: str, quotes: dict[str, Quote | None]
+        self,
+        user_id: UserId,
+        market: MarketModule,
+        symbol: str,
+        quotes: dict[str, Quote | None],
     ) -> Quote | None:
         """그 종목의 오늘 시세. 읽지 못하면 None. quotes에 이미 있으면 다시 읽지 않는다."""
         if symbol not in quotes:
             try:
-                quotes[symbol] = await self._domestic.quote(user_id, symbol)
+                quotes[symbol] = await market.quote(user_id, symbol)
             except NOT_READ:
                 quotes[symbol] = None
         return quotes[symbol]
 
     async def _orderable(
-        self, user_id: UserId, order: OrderRequest, quote: Quote | None
+        self, user_id: UserId, market: MarketModule, order: OrderRequest, quote: Quote | None
     ) -> int | None:
         """주문 가능 수량. 시장가는 오늘 시세(quote)의 상한가로 묻는다.
 
@@ -976,13 +1010,14 @@ class OrderService:
         """
         upper_limit = None if quote is None else quote.upper_limit
         try:
-            return await self._domestic.orderable_qty(user_id, order, upper_limit)
+            return await market.orderable_qty(user_id, order, upper_limit)
         except NOT_READ:
             return None
 
     async def _option_book(
         self,
         user_id: UserId,
+        market: MarketModule,
         account: AccountState,
         quotes: dict[str, Quote | None],
         assumed: Fill | None,
@@ -994,7 +1029,7 @@ class OrderService:
         None이면 늘리는 옵션 주문이 `option_book_unknown`으로 막히고, 청산은 지나간다.
         """
         try:
-            fills = await self._domestic.todays_fills(user_id)
+            fills = await market.todays_fills(user_id)
         except (NHError, UnknownApi, KeyNotRegistered):
             return None
         if fills is None:
@@ -1009,7 +1044,7 @@ class OrderService:
         contracts: dict[str, Contract] = {}
         for symbol in symbols:
             try:
-                found = await self._domestic.contract(symbol)
+                found = await market.contract(user_id, symbol)
             except MasterUnavailable:
                 return None
             if found is None:
@@ -1021,7 +1056,7 @@ class OrderService:
             if o.side == "buy" and _at_market(o) and contracts[o.symbol].kind in OPTION_KINDS
         }
         for symbol in market_buys:
-            quote = await self._quote(user_id, symbol, quotes)
+            quote = await self._quote(user_id, market, symbol, quotes)
             if quote is None:
                 return None
             contracts[symbol] = _todays_limit(contracts[symbol], quote)
@@ -1036,9 +1071,12 @@ class OrderService:
         stuck = orders.unsettled(self._conn, user_id, symbol)
         return any(row.submitted_at.astimezone(KST).date() == today for row in stuck)
 
-    async def _reconcile(self, user_id: UserId, *, tolerate_failure: bool = False) -> None:
-        """`tolerate_failure`면 주문 내역을 읽지 못해도 멈추지 않는다(미리보기·주문 재검사).
+    async def _reconcile(
+        self, user_id: UserId, market: Market | None = None, *, tolerate_failure: bool = False
+    ) -> None:
+        """오늘 나갔는지 모르는 행을 그 행의 시장 주문 내역과 맞춘다. market을 주면 그 시장만.
 
+        `tolerate_failure`면 주문 내역을 읽지 못해도 멈추지 않는다(미리보기·주문 재검사).
         행은 그대로 남아 그 종목의 늘리는 주문을 계속 막고, 줄이는 주문은 지나갈 수 있다.
         """
         today = self._today()
@@ -1046,35 +1084,40 @@ class OrderService:
             row
             for row in orders.unsettled(self._conn, user_id)
             if row.submitted_at.astimezone(KST).date() == today
+            and (market is None or row.market == market)
         ]
-        if not stuck:
-            return
-        started = time.perf_counter_ns()
-        try:
-            history = await call_nh(self._domestic.todays_orders(user_id))
-        except (Unavailable, BrokerRejected) as exc:
-            if not tolerate_failure:
-                raise
-            failed: dict[str, JsonValue] = {
-                "outcome": "failed",
-                "stuck": len(stuck),
-                "error": type(exc).__name__,
-            }
-            self._audit(user_id, "order.reconcile", failed, started)
-            return
-        bound = {order_no_key(n) for n in orders.bound_order_numbers(self._conn, user_id)}
-        for row in stuck:
-            found = [candidate for candidate in history if _matches(row, candidate, today, bound)]
-            detail: dict[str, JsonValue] = {"order_id": row.id, "candidates": len(found)}
-            if len(found) == 1:
-                match = found[0]
-                status = STATUSES[match.state]
-                self._update(user_id, row.id, Outcome(status, nh_order_no=match.order.order_no))
-                bound.add(order_no_key(match.order.order_no))
-                detail |= {"outcome": "matched", "status": status}
-            else:
-                detail["outcome"] = "ambiguous" if found else "unmatched"
-            self._audit(user_id, "order.reconcile", detail, started)
+        # 연결하지 않은 시장의 행은 내역을 읽을 수 없어 그대로 둔다.
+        for where in self._markets:
+            rows = [row for row in stuck if row.market == where]
+            if not rows:
+                continue
+            started = time.perf_counter_ns()
+            try:
+                history = await call_nh(self._market(where).todays_orders(user_id))
+            except (Unavailable, BrokerRejected) as exc:
+                if not tolerate_failure:
+                    raise
+                failed: dict[str, JsonValue] = {
+                    "outcome": "failed",
+                    "stuck": len(rows),
+                    "error": type(exc).__name__,
+                }
+                self._audit(user_id, "order.reconcile", failed, started)
+                continue
+            numbers = orders.bound_order_numbers(self._conn, user_id, where)
+            bound = {order_no_key(n) for n in numbers}
+            for row in rows:
+                found = [c for c in history if _matches(row, c, today, bound)]
+                detail: dict[str, JsonValue] = {"order_id": row.id, "candidates": len(found)}
+                if len(found) == 1:
+                    match = found[0]
+                    status = STATUSES[match.state]
+                    self._update(user_id, row.id, Outcome(status, nh_order_no=match.order.order_no))
+                    bound.add(order_no_key(match.order.order_no))
+                    detail |= {"outcome": "matched", "status": status}
+                else:
+                    detail["outcome"] = "ambiguous" if found else "unmatched"
+                self._audit(user_id, "order.reconcile", detail, started)
 
     async def _submit(
         self,
@@ -1092,9 +1135,10 @@ class OrderService:
         보내지 않는다. 보낸 뒤 결과 기록이나 다시 읽기에 실패하면 감사 로그에 unknown을 남기고
         UnknownState로 알린다. 갱신하지 못한 행은 SUBMITTED로 남아 나갔는지 모르는 행이 된다.
         """
+        market = self._market(order.market)
         order_id = orders.insert_submitted(self._conn, user_id, order, self._clock(), origin)
         try:
-            ack = await self._domestic.send_order(user_id, order)
+            ack = await market.send_order(user_id, order)
         except Rejected as exc:
             if _undecided(exc):
                 outcome = Outcome("UNKNOWN", msg_cd=exc.code or None, msg_cntn=exc.message or None)
@@ -1149,11 +1193,11 @@ class OrderService:
             raise BrokerRejected(stored.msg_cd or "", stored.msg_cntn or "")
         return stored
 
-    async def _cancellable(self, user_id: UserId, order_no: str) -> Order:
+    async def _cancellable(self, user_id: UserId, market: MarketModule, order_no: str) -> Order:
         """오늘 주문 내역에서 그 번호의 남은 수량이 있는 주문(취소 주문 행은 빼고)."""
         if not order_no.strip():
             raise InvalidCancel(order_no)
-        for row in await call_nh(self._domestic.todays_orders(user_id)):
+        for row in await call_nh(market.todays_orders(user_id)):
             found = row.order
             cancellable = row.division != "cancel" and found.remaining_quantity > 0
             if same_order_no(found.order_no, order_no) and cancellable:

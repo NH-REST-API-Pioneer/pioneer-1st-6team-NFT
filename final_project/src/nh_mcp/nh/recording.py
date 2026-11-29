@@ -16,12 +16,23 @@ from nh_mcp.domain import JsonValue
 from nh_mcp.nh.client import TOKEN_PATH, JsonObject, NHError, parse_body
 
 REDACTED = "<redacted>"
-# 명세에서 계좌번호·계좌명·사용자 IP를 담는 필드(ac_no, occurs1_ac_no, occurs1_ac_nm,
-# occurs1_user_ip_addr)와 인증 값.
+# 명세에서 계좌번호·계좌명·사용자 IP·작업자 ID를 담는 필드와 인증 값. 국내 ac_no,
+# occurs1_ac_no, occurs1_ac_nm, occurs1_user_ip_addr. 해외 주문 내역 occurs1_ip_addr,
+# occurs1_user_id. 해외 실시간 O1 구독 응답의 action_acnt(계좌번호, 명세에 없음, m8-facts 4절).
 SENSITIVE_FIELDS = frozenset(
-    {"access_token", "appkey", "appsecret", "ac_no", "ac_nm", "user_ip_addr"}
+    {
+        "access_token",
+        "appkey",
+        "appsecret",
+        "ac_no",
+        "ac_nm",
+        "user_ip_addr",
+        "ip_addr",
+        "user_id",
+        "action_acnt",
+    }
 )
-SENSITIVE_SUFFIXES = ("_ac_no", "_ac_nm", "_user_ip_addr")
+SENSITIVE_SUFFIXES = ("_ac_no", "_ac_nm", "_ip_addr", "_user_id")
 REPLAY_TOKEN = "replay-token-not-real"
 
 

@@ -6,12 +6,22 @@
 
 import json
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Literal, cast
 
-from nh_mcp.domain import Clock, JsonValue, Market, OptionLimits, RiskLimits, UserId
+from nh_mcp.domain import (
+    MARKET_NAMES,
+    Clock,
+    JsonValue,
+    Market,
+    OptionLimits,
+    RiskLimits,
+    UserId,
+    money,
+)
 from nh_mcp.guard.confirm import judge
 from nh_mcp.services.approval import Approval
 from nh_mcp.store import audit, confirm_tokens, limits
@@ -117,13 +127,15 @@ def _limits_from(raw: object) -> RiskLimits | None:
 
 
 @dataclass(frozen=True)
-class _Pending:
+class PendingLimits:
+    """승인을 기다리는 한도 변경. 금액은 그 시장 계좌의 통화다(국내 원, 해외 달러)."""
+
     market: Market
     current: RiskLimits | None
     requested: RiskLimits
 
 
-def _parse(payload: str) -> _Pending | None:
+def _parse(payload: str) -> PendingLimits | None:
     try:
         values = _object(json.loads(payload))
     except ValueError:
@@ -137,7 +149,7 @@ def _parse(payload: str) -> _Pending | None:
         return None
     if current is None and values["current"] is not None:
         return None
-    return _Pending("domestic" if market == "domestic" else "overseas", current, requested)
+    return PendingLimits("domestic" if market == "domestic" else "overseas", current, requested)
 
 
 def _option_values(value: OptionLimits | None) -> tuple[str, str, str]:
@@ -147,7 +159,7 @@ def _option_values(value: OptionLimits | None) -> tuple[str, str, str]:
 
 
 def _option_message(current: OptionLimits | None, requested: OptionLimits | None) -> str:
-    """승인 문구의 옵션 부분. 양쪽 다 옵션 한도가 없으면 빈 문자열."""
+    """승인 문구의 옵션 부분(국내만). 양쪽 다 옵션 한도가 없으면 빈 문자열."""
     if current is None and requested is None:
         return ""
     before, after = _option_values(current), _option_values(requested)
@@ -170,26 +182,43 @@ def _combo_message(current: OptionLimits | None, requested: OptionLimits | None)
     return f", 묶음 최대 손실 {before}→{after}"
 
 
-def _message(current: RiskLimits | None, requested: RiskLimits) -> str:
+def _message(
+    market: Market, currency: str, current: RiskLimits | None, requested: RiskLimits
+) -> str:
+    """승인 창 문구. 하루 손실은 그 시장 계좌의 통화로 쓴다."""
     before_loss = "없음" if current is None else str(current.daily_loss)
     before_position = "없음" if current is None else str(current.max_position)
     before_qty = "없음" if current is None else str(current.max_order_qty)
     options = _option_message(None if current is None else current.options, requested.options)
     return (
-        f"한도를 바꿉니다. 하루 손실 {before_loss}→{requested.daily_loss}원, "
+        f"{MARKET_NAMES[market]} 한도를 바꿉니다. "
+        f"하루 손실 {before_loss}→{money(requested.daily_loss, currency)}, "
         f"종목별 최대 {before_position}→{requested.max_position}계약, "
         f"1회 최대 {before_qty}→{requested.max_order_qty}계약{options}. 승인할까요?"
     )
 
 
 class LimitService:
-    def __init__(self, conn: sqlite3.Connection, clock: Clock, approve_base_url: str) -> None:
+    """currencies는 연결한 시장마다 그 계좌의 통화(시장 모듈의 `currency`)다. 문구의 금액 단위다."""
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        clock: Clock,
+        approve_base_url: str,
+        currencies: Mapping[Market, str],
+    ) -> None:
         self._conn = conn
         self._clock = clock
         self._approve_base_url = approve_base_url.rstrip("/")
+        self._currencies = currencies
 
     def get(self, user_id: UserId, market: Market) -> RiskLimits | None:
         return limits.get(self._conn, user_id, market)
+
+    def currency(self, market: Market) -> str:
+        """그 시장 한도 금액의 통화(국내 KRW, 해외 USD)."""
+        return self._currencies[market]
 
     def plan(self, user_id: UserId, market: Market, requested: RiskLimits) -> LimitPlan:
         """requested.options가 None이면 지금 옵션 한도를, requested.options.max_combo_loss가
@@ -207,7 +236,7 @@ class LimitService:
             needs_approval=needs_approval,
             current=current,
             requested=requested,
-            message=_message(current, requested),
+            message=_message(market, self.currency(market), current, requested),
             state=_payload(market, current, requested),
         )
 
@@ -256,13 +285,12 @@ class LimitService:
         self._audit_approve(user_id, pending, "rejected", "link")
         return True
 
-    def pending(self, user_id: UserId, token: str) -> tuple[RiskLimits | None, RiskLimits] | None:
-        """링크 화면에 보여 줄 (지금 값, 바뀔 값). 토큰을 소진하지 않는다."""
+    def pending(self, user_id: UserId, token: str) -> PendingLimits | None:
+        """링크 화면에 보여 줄 시장, 지금 값, 바뀔 값. 토큰을 소진하지 않는다."""
         row = confirm_tokens.find(self._conn, token)
         if judge(row, user_id, "limits", self._clock()) != "usable" or row is None:
             return None
-        parsed = _parse(row.payload)
-        return None if parsed is None else (parsed.current, parsed.requested)
+        return _parse(row.payload)
 
     def _apply(self, user_id: UserId, market: Market, plan: LimitPlan, method: str) -> SetResult:
         change = Change(plan.current, plan.requested)
@@ -303,10 +331,12 @@ class LimitService:
         self, user_id: UserId, market: Market, plan: LimitPlan, outcome: str, method: str
     ) -> None:
         self._audit_approve(
-            user_id, _Pending(market, plan.current, plan.requested), outcome, method
+            user_id, PendingLimits(market, plan.current, plan.requested), outcome, method
         )
 
-    def _audit_approve(self, user_id: UserId, pending: _Pending, outcome: str, method: str) -> None:
+    def _audit_approve(
+        self, user_id: UserId, pending: PendingLimits, outcome: str, method: str
+    ) -> None:
         detail: dict[str, JsonValue] = {
             "market": pending.market,
             "outcome": outcome,

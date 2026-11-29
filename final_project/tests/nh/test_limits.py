@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 
-from nh_mcp.nh.limits import PER_SECOND, RateLimiter, UnknownApi, grade_of
+from nh_mcp.nh.limits import PER_SECOND, Grade, RateLimiter, UnknownApi, grade_of
 
 
 class FakeTime:
@@ -89,6 +89,30 @@ def test_spec_grades() -> None:
     assert grade_of("/trade/v1/domestic/product-detail") == "account"
     assert grade_of("/trade/v1/domestic/order") == "order"
     assert grade_of("/auth-service/v1/token") == "default"
+
+
+@pytest.mark.parametrize(
+    ("name", "grade"),
+    [
+        ("product-detail", "account"),
+        ("product-expiry", "account"),
+        ("market-operations", "account"),
+        ("price", "quote"),
+        ("bid-price", "quote"),
+        ("chart-minute", "quote"),
+        ("chart-daily", "quote"),
+        ("deposit", "account"),
+        ("open-interest", "account"),
+        ("orderable-quantity", "account"),
+        ("order-history", "account"),
+        ("order-error", "account"),
+        ("cumulative-pl", "account"),
+        ("order", "order"),
+    ],
+)
+def test_overseas_grades_follow_each_spec_file(name: str, grade: Grade) -> None:
+    """명세 overseas_<name>.md의 "API 요청 제한" 줄(시세·계좌·주문 LIMIT)."""
+    assert grade_of(f"/trade/v1/overseas/{name}") == grade
 
 
 def test_unknown_api_is_refused() -> None:

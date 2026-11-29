@@ -39,6 +39,7 @@ from nh_mcp.domain import (
     InstrumentRules,
     JsonValue,
     Leg,
+    Market,
     MaxLoss,
     OrderRequest,
     RunSnapshot,
@@ -662,12 +663,15 @@ def _message(spec: _Spec, ticket: _Ticket) -> str:
     return "\n".join(lines)
 
 
-def combo_ids(conn: sqlite3.Connection, user_id: UserId) -> dict[str, str]:
-    """그 사용자의 다리 주문: 비교용 주문번호(`order_no_key`) → 묶음 id. get_orders가 쓴다."""
+def combo_ids(conn: sqlite3.Connection, user_id: UserId, market: Market) -> dict[str, str]:
+    """그 사용자·그 시장의 다리 주문: 비교용 주문번호(`order_no_key`) → 묶음 id. get_orders가 쓴다.
+
+    국내와 해외는 주문번호를 따로 매겨, 다른 시장의 같은 번호에 묶음 id가 붙지 않게 시장으로 거른다.
+    """
     return {
         order_no_key(order.nh_order_no): order.combo_id
         for order in orders.list_for(conn, user_id)
-        if order.combo_id is not None and order.nh_order_no
+        if order.combo_id is not None and order.nh_order_no and order.market == market
     }
 
 
@@ -693,7 +697,7 @@ class ComboService:
         self._domestic = deps.domestic
         self._products = deps.products
         self._orders = deps.orders
-        self._queries = QueryService(deps.domestic)
+        self._queries = QueryService({"domestic": deps.domestic})
         self._sleep = sleep
         self._orders_enabled = orders_enabled
 
@@ -703,7 +707,7 @@ class ComboService:
         started = time.perf_counter_ns()
         detail: dict[str, JsonValue] = {"combo": _request_json(request), "resume": False}
         try:
-            contracts = await self._contracts(request)
+            contracts = await self._contracts(user_id, request)
             combo = self._admitted(user_id, plan(request, contracts))
             spec = _Spec(secrets.token_hex(8), request, combo, contracts)
             warnings = await self._recheck(user_id, spec, NOTHING_YET)
@@ -826,7 +830,7 @@ class ComboService:
         started = time.perf_counter_ns()
         detail: dict[str, JsonValue] = {"combo": _request_json(request), "run_id": run.run_id}
         try:
-            contracts = await self._contracts(request)
+            contracts = await self._contracts(user_id, request)
             combo = self._admitted(user_id, plan(request, contracts))
             spec = _Spec(secrets.token_hex(8), request, combo, contracts)
             rules = await self._products.rules_for(user_id, contracts[combo.sequence[1]])
@@ -884,12 +888,12 @@ class ComboService:
             raise ConfirmInvalid()
         return ticket
 
-    async def _contracts(self, request: ComboRequest) -> tuple[Contract, Contract]:
+    async def _contracts(self, user_id: UserId, request: ComboRequest) -> tuple[Contract, Contract]:
         """요청의 다리 순서대로 종목 마스터의 종목. 없으면 UnknownSymbol."""
         first, second = request.legs
         return (
-            await self._queries.contract(first.symbol),
-            await self._queries.contract(second.symbol),
+            await self._queries.contract(user_id, "domestic", first.symbol),
+            await self._queries.contract(user_id, "domestic", second.symbol),
         )
 
     async def _spec(self, found: ComboRow) -> _Spec | None:
@@ -898,7 +902,8 @@ class ComboService:
         if parsed is None:
             return None
         request, combo = parsed
-        return _Spec(found.combo.id, request, combo, await self._contracts(request))
+        contracts = await self._contracts(found.combo.user_id, request)
+        return _Spec(found.combo.id, request, combo, contracts)
 
     def _admitted(self, user_id: UserId, combo: ComboPlan | None) -> ComboPlan:
         """묶음 전체 규칙 1~5를 지금 한도와 스위치로 지난 계획. 막히면 RiskBlocked."""
@@ -907,6 +912,7 @@ class ComboService:
             limits.get(self._conn, user_id, "domestic"),
             features.enabled(self._conn, user_id, "options"),
             features.enabled(self._conn, user_id, "option_sell"),
+            self._domestic.currency,
         )
         if block is not None:
             raise RiskBlocked(*block)

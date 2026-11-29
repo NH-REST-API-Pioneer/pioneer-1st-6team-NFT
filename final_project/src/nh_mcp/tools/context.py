@@ -25,7 +25,13 @@ from nh_mcp.services.orders import (
     RiskBlocked,
     UnknownState,
 )
-from nh_mcp.services.queries import BrokerRejected, KeyMissing, Unavailable, UnknownSymbol
+from nh_mcp.services.queries import (
+    BrokerRejected,
+    KeyMissing,
+    MarketUnsupported,
+    Unavailable,
+    UnknownSymbol,
+)
 from nh_mcp.services.strategy import AUTO_RUN_OFF
 
 DOMESTIC_ONLY = "지금은 국내(domestic)만 지원합니다."
@@ -80,6 +86,8 @@ _FIXED: dict[type[Exception], tuple[envelope.ErrorCode, str]] = {
         "INVALID_INPUT",
         "그 combo_id의 묶음이 없습니다. place_combo 결과의 combo_id를 그대로 넣어 주세요.",
     ),
+    # 서버에 그 시장 모듈을 연결하지 않았다. 도구 본문의 국내 전용 거절과 같은 답이다.
+    MarketUnsupported: ("INVALID_INPUT", DOMESTIC_ONLY),
 }
 
 

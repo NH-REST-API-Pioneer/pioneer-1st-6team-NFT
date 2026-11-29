@@ -19,6 +19,8 @@ def test_search_symbol_returns_codes_expiry_and_multiplier(serve: Serve) -> None
     assert result["ok"] is True
     first = result["data"]["symbols"][0]
     assert first == {
+        "market": "domestic",
+        "currency": "KRW",
         "symbol": "A016C000",
         "name": "코스피200 F 202612",
         "underlying": "KOSPI",
@@ -32,10 +34,10 @@ def test_search_symbol_returns_codes_expiry_and_multiplier(serve: Serve) -> None
 
 def test_search_symbol_rejects_bad_input(serve: Serve) -> None:
     world = World()
-    overseas = asyncio.run(search(serve, world, {"query": "ES", "market": "overseas"}))
     empty = asyncio.run(search(serve, world, {"query": "  "}))
+    long = asyncio.run(search(serve, world, {"query": "가" * 41}))
 
-    for result in (overseas, empty):
+    for result in (empty, long):
         assert result["ok"] is False
         assert result["error"]["code"] == "INVALID_INPUT"
 

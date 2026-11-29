@@ -106,7 +106,9 @@ class Setup:
         master = DomesticMaster(self.clock, httpx2.MockTransport(self.world.master))
         self.domestic = DomesticMarket(self.world.pool, master, self.clock)
         products = DomesticProducts(self.world.pool, self.clock)
-        self.orders = OrderService(self.conn, self.clock, self.domestic, products, True)
+        self.orders = OrderService(
+            self.conn, self.clock, {"domestic": self.domestic}, {"domestic": products}, True
+        )
         self.slept: list[timedelta] = []
         deps = ComboDeps(self.domestic, products, self.orders)
         self.service = ComboService(self.conn, self.clock, deps, self.sleep, True)
@@ -175,8 +177,8 @@ class Setup:
         self.exchange.holdings.append((FAR, "1", 2))
 
     def vertical(self) -> ComboContext:
-        first = asyncio.run(self.domestic.contract(CALL))
-        second = asyncio.run(self.domestic.contract(CALL_730))
+        first = asyncio.run(self.domestic.contract(self.user, CALL))
+        second = asyncio.run(self.domestic.contract(self.user, CALL_730))
         assert first is not None and second is not None
         found = plan(VERTICAL, (first, second))
         assert found is not None

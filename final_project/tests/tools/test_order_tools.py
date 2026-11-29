@@ -521,15 +521,6 @@ def test_a_limit_order_with_no_price_key_is_invalid(serve: Serve) -> None:
     assert shop.nh.requests == []
 
 
-def test_overseas_preview_is_not_supported(serve: Serve) -> None:
-    shop = Shop()
-
-    (preview,) = run(serve, shop, [("preview_order", {"order": BUY, "market": "overseas"})])
-
-    assert preview["error"]["code"] == "INVALID_INPUT"
-    assert shop.nh.requests == []
-
-
 def test_a_market_order_without_a_price_and_spaces_around_values_are_fine(serve: Serve) -> None:
     shop = Shop()
     market_buy = {"symbol": f" {SYMBOL} ", "side": "buy", "type": "market", "quantity": 1}
@@ -573,15 +564,6 @@ def test_cancel_of_an_order_that_is_not_open_is_invalid_input(serve: Serve) -> N
     assert cancelled["error"]["code"] == "INVALID_INPUT"
     assert "get_orders" in cancelled["error"]["message"]
     assert shop.calls(CANCEL) == 0
-
-
-def test_cancel_overseas_is_not_supported(serve: Serve) -> None:
-    shop = Shop()
-
-    (cancelled,) = run(serve, shop, [("cancel_order", {"order_no": "1", "market": "overseas"})])
-
-    assert cancelled["error"]["code"] == "INVALID_INPUT"
-    assert shop.nh.requests == []
 
 
 def test_no_answer_to_a_cancel_is_unknown_state(serve: Serve) -> None:

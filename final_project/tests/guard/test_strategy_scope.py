@@ -389,6 +389,19 @@ def test_a_market_buy_counts_at_the_contracts_upper_limit() -> None:
     )
 
 
+def test_scope_messages_use_the_given_currency() -> None:
+    premium = ScopeInput(
+        option_run(premium_today=Decimal("600000")), option_order(), 0, NOW, CALL, currency="USD"
+    )
+    loss = ScopeInput(run(strategy_pnl=LOSS_HIT), order(), 0, NOW, FUTURE, currency="USD")
+
+    message = evaluate_scope(premium).message
+
+    assert message.startswith("이 전략의 하루 옵션 프리미엄(1000000달러)을 넘습니다. ")
+    assert message.endswith(" = 1100000.00달러.")
+    assert evaluate_scope(loss).message == "이 전략의 일일 손실 한도 300000달러에 닿았습니다."
+
+
 def test_the_premium_message_shows_the_sum() -> None:
     inp = ScopeInput(option_run(premium_today=Decimal("600000")), option_order(), 0, NOW, CALL)
 
@@ -396,7 +409,7 @@ def test_the_premium_message_shows_the_sum() -> None:
 
     assert decision.rule == SCOPE_PREMIUM
     assert decision.message == (
-        "이 전략의 하루 옵션 프리미엄 1000000원을 넘습니다. "
+        "이 전략의 하루 옵션 프리미엄(1000000원)을 넘습니다. "
         "오늘 이 전략의 매수(체결과 미체결) 600000 + 이번 주문 500000.00 = 1100000.00원."
     )
 

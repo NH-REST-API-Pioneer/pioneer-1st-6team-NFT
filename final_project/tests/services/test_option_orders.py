@@ -162,7 +162,9 @@ class Setup:
         products = DomesticProducts(self.world.pool, self.clock)
         limits.put(self.conn, self.user, "domestic", LIMITS, T0)
         features.turn_on(self.conn, self.user, "options", T0)
-        self.service = OrderService(self.conn, self.clock, domestic, products, True)
+        self.service = OrderService(
+            self.conn, self.clock, {"domestic": domestic}, {"domestic": products}, True
+        )
 
     def holding(self, *rows: dict[str, str]) -> None:
         self.nh.replies[OPEN_INTEREST] = [(200, occurs(*rows))]

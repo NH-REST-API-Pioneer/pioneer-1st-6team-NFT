@@ -31,10 +31,13 @@ from nh_mcp.domain import Clock
 from nh_mcp.keys.page import AutoRunSwitch, KeysPage, OptionSwitches, add_keys_routes
 from nh_mcp.keys.service import KeyStore, Verify, demo_server_verifier
 from nh_mcp.keys.vault import Vault
+from nh_mcp.markets.base import Markets
 from nh_mcp.markets.domestic import DomesticMarket
 from nh_mcp.markets.domestic_master import DomesticMaster
 from nh_mcp.markets.domestic_products import DomesticProducts
 from nh_mcp.markets.options import DomesticOptions
+from nh_mcp.markets.overseas import OverseasMarket
+from nh_mcp.markets.overseas_products import OverseasProducts
 from nh_mcp.models.page import MODELS_PATH, ModelsPage, add_models_routes
 from nh_mcp.models.store import ModelStore, remove_drafts
 from nh_mcp.nh.clients import ClientPool
@@ -148,9 +151,15 @@ def attach(mcp: FastMCP, wiring: Wiring) -> Parts:
     ctx = ToolContext(wiring.conn, wiring.clock, keys_url)
     master = DomesticMaster(wiring.clock, transport=wiring.master)
     domestic = DomesticMarket(pool, master, wiring.clock)
-    queries = QueryService(domestic)
-    # get_account가 계좌를 받을 때마다 옵션 보유 기록을 맞춘다. 주문 점검은 OrderService가 맞춘다.
-    holdings = HoldingService(wiring.conn, domestic)
+    # 해외 종목 정보(마스터·틱·거래 시간·만기)는 하루에 한 번 받아 종목 찾기, 해외 시장 모듈, 주문
+    # 규칙이 나눠 쓴다.
+    abroad = OverseasProducts(pool, wiring.clock, wiring.master)
+    # 조회·계좌·주문 서비스는 요청의 시장으로 모듈을 고른다. 옵션·묶음·전략은 국내 모듈을 쥔다.
+    markets: Markets = {
+        "domestic": domestic,
+        "overseas": OverseasMarket(pool, abroad, wiring.clock),
+    }
+    queries = QueryService(markets)
     recorder = Recorder(
         wiring.conn,
         wiring.settings.ticks_db_path,
@@ -169,7 +178,13 @@ def attach(mcp: FastMCP, wiring: Wiring) -> Parts:
     runner: Runner | None = None
     strategies: StrategyService | None = None
     if wiring.settings.orders_enabled:
-        orders = OrderService(wiring.conn, wiring.clock, domestic, products, orders_enabled=True)
+        orders = OrderService(
+            wiring.conn,
+            wiring.clock,
+            markets,
+            {"domestic": products, "overseas": abroad},
+            orders_enabled=True,
+        )
         # 묶음 도구(place_combo)와 실행기의 자동 묶음(place_run)이 같은 묶음 서비스를 쓴다. 다리는
         # 둘 다 OrderService.place_leg로만 나간다(불변식 2).
         combos = ComboService(
@@ -207,19 +222,27 @@ def attach(mcp: FastMCP, wiring: Wiring) -> Parts:
     # 켜지 않은 묶음("자동 실행", "옵션")의 도구를 그 사용자의 도구 목록에서 뺀다.
     mcp.add_middleware(FeatureGate(ctx, partial(features.enabled, wiring.conn)))
     register_connection_tools(mcp, ctx, connection)
-    register_market_tools(mcp, ctx, SymbolService(master), queries, options)
+    register_market_tools(mcp, ctx, SymbolService(master, abroad), queries, options)
     register_option_tools(mcp, ctx, options)
     # 틱 저장은 주문을 내지 않으므로 기본 묶음이다(주문 스위치와 상관없이 붙인다).
     register_recording_tools(mcp, ctx, recording, limiter)
+    # 한도 금액은 그 시장 계좌의 통화다(국내 원, 해외 달러). 승인 문구가 그 단위로 쓴다.
     limit_service = LimitService(
-        wiring.conn, wiring.clock, wiring.settings.public_base_url + APPROVE_PATH
+        wiring.conn,
+        wiring.clock,
+        wiring.settings.public_base_url + APPROVE_PATH,
+        {name: module.currency for name, module in markets.items()},
     )
     register_limit_tools(mcp, ctx, limit_service, limiter)
     add_limits_routes(mcp, LimitsPage(login, limit_service))
     # 백테스트는 주문을 내지 않으므로 주문 스위치와 상관없이 붙인다. 급히 멈추려면 실행기를 내린다.
     # 틱 실행은 수신기가 저장한 체결·호가를 읽는다(ticks.db는 수신기가 켜질 때 열린다).
-    sources = Sources(queries, products, models, lambda: recorder.store, options)
-    backtests = BacktestService(wiring.conn, wiring.clock, sources, sandbox)
+    backtests = BacktestService(
+        wiring.conn,
+        wiring.clock,
+        Sources(queries, products, models, lambda: recorder.store, options),
+        sandbox,
+    )
     register_backtest_tools(mcp, ctx, backtests, limiter, models_url)
     if orders is not None and combos is not None and strategies is not None:
         register_order_tools(mcp, ctx, orders, limiter)
@@ -227,13 +250,14 @@ def attach(mcp: FastMCP, wiring: Wiring) -> Parts:
         register_strategy_tools(mcp, ctx, strategies, limiter)
         # 묶음 도구도 주문 스위치를 따르고 "옵션" 묶음을 켰을 때만 보인다.
         register_combo_tools(mcp, ctx, combos, limiter)
+    # get_account가 계좌를 받을 때마다 옵션 보유 기록을 맞춘다. 주문 점검은 OrderService가 맞춘다.
     # 주문 스위치가 켜졌으면 get_orders가 응답을 못 받은 주문을 대조한다(UNKNOWN_STATE 안내가
     # get_orders를 가리킨다).
     register_account_tools(
         mcp,
         ctx,
         queries,
-        holdings,
+        HoldingService(wiring.conn, markets),
         OrderSources(partial(combo_ids, wiring.conn), None if orders is None else orders.reconcile),
     )
     return Parts(login, store, pool, models, recorder, runner, strategies)

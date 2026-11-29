@@ -259,7 +259,7 @@ class Lab:
         # 사용자가 저장한 체결·호가. 수신기 대신 테스트가 묶음을 직접 쓴다.
         self.ticks = ticks.TickStore(ticks.connect(":memory:"))
         sources = Sources(
-            QueryService(domestic),
+            QueryService({"domestic": domestic}),
             DomesticProducts(self.world.pool, clock),
             self.world.models,
             lambda: self.ticks,

@@ -169,7 +169,7 @@ def test_disconnect_stops_strategies_while_the_key_is_still_there() -> None:
     user = users.get_or_create(world.conn, "g-admin", "admin@example.com", T0)
     asyncio.run(world.store.register(user, "domestic", Credentials("app-key-1", "secret-1")))
     master = DomesticMaster(world.clock, transport=httpx2.MockTransport(world.master))
-    queries = QueryService(DomesticMarket(world.pool, master, world.clock))
+    queries = QueryService({"domestic": DomesticMarket(world.pool, master, world.clock)})
     recording = RecordingService(world.conn, world.recorder, queries, world.models, "url")
     seen: list[tuple[UserId, list[Market]]] = []
 

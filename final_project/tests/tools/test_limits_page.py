@@ -13,7 +13,7 @@ from conftest import Serve
 from fakes import SETTINGS, World, browser_login
 
 from nh_mcp.auth.web import CALLBACK_PATH, LOGIN_PATH, SESSION_COOKIE, safe_return_to
-from nh_mcp.domain import OptionLimits, RiskLimits, UserId
+from nh_mcp.domain import Market, OptionLimits, RiskLimits, UserId
 from nh_mcp.services.limits import APPROVE_PATH, LimitService
 from nh_mcp.store import confirm_tokens, limits, users
 from nh_mcp.store.confirm_tokens import NewToken
@@ -31,15 +31,23 @@ def me(world: World) -> UserId:
 
 
 def service(world: World) -> LimitService:
-    return LimitService(world.conn, world.clock, SETTINGS.public_base_url + APPROVE_PATH)
+    currencies: dict[Market, str] = {"domestic": "KRW", "overseas": "USD"}
+    return LimitService(
+        world.conn, world.clock, SETTINGS.public_base_url + APPROVE_PATH, currencies
+    )
 
 
-def link(world: World, requested: RiskLimits = HIGHER, owner: UserId | None = None) -> str:
+def link(
+    world: World,
+    requested: RiskLimits = HIGHER,
+    owner: UserId | None = None,
+    market: Market = "domestic",
+) -> str:
     """승인 링크 하나를 발급하고 토큰을 돌려준다. 승인 창이 없는 클라이언트를 흉내 낸다."""
     user = owner if owner is not None else me(world)
     svc = service(world)
-    plan = svc.plan(user, "domestic", requested)
-    result = svc.commit(user, "domestic", plan, "unsupported")
+    plan = svc.plan(user, market, requested)
+    result = svc.commit(user, market, plan, "unsupported")
     assert result.approval_url is not None
     return result.approval_url.rsplit("/", 1)[1]
 
@@ -117,6 +125,22 @@ def test_owner_sees_current_and_new_values_and_get_changes_nothing(serve: Serve)
     assert stored(world) == CURRENT
     assert usable(world, token)
     assert pages[1].status_code == 200
+
+
+def test_an_overseas_link_names_the_market_and_shows_dollars(serve: Serve) -> None:
+    world = World()
+    token = link(world, RiskLimits(Decimal(1000), 2, 1), market="overseas")
+    pages: list[httpx2.Response] = []
+
+    async def step(http: httpx2.AsyncClient, base: str, _: str) -> None:
+        pages.append(await http.get(base + path(token)))
+
+    browser(serve, world, step)
+
+    body = pages[0].text
+    assert "해외 한도 변경" in body
+    assert "1000달러" in body
+    assert "원</td>" not in body
 
 
 def test_page_shows_option_limits_in_korean(serve: Serve) -> None:

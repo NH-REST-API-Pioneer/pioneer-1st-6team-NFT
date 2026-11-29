@@ -22,6 +22,7 @@ HIGHER: dict[str, Any] = {"daily_loss": "50000", "max_position": 5, "max_order_q
 OPTIONS = OptionLimits(Decimal("500000"), 10, 2)
 WITH_OPTIONS = RiskLimits(Decimal("100000"), 3, 2, OPTIONS)
 OPTION_ARGS: dict[str, Any] = {"premium_daily": "500000", "max_position": 10, "max_short": 2}
+OVERSEAS_ARGS: dict[str, Any] = {"daily_loss": "1000", "max_position": 2, "max_order_qty": 1}
 
 
 @dataclass
@@ -126,14 +127,49 @@ def test_get_returns_my_limits_only(serve: Serve) -> None:
     assert theirs["data"]["limits"] is None
 
 
-def test_overseas_is_not_supported_yet(serve: Serve) -> None:
+def test_overseas_limits_are_their_own_and_in_dollars(serve: Serve) -> None:
     world = fresh()
+    limits.put(world.conn, me(world), "domestic", CURRENT, world.clock())
+    window = Window("accept")
 
-    assert run(serve, world, "get_risk_limits", {"market": "overseas"})["error"]["code"] == (
-        "INVALID_INPUT"
-    )
-    set_args = {**ARGS, "market": "overseas"}
-    assert run(serve, world, "set_risk_limits", set_args)["error"]["code"] == "INVALID_INPUT"
+    before = run(serve, world, "get_risk_limits", {"market": "overseas"})
+    result = run(serve, world, "set_risk_limits", {**OVERSEAS_ARGS, "market": "overseas"}, window)
+    after = run(serve, world, "get_risk_limits", {"market": "overseas"})
+
+    data = before["data"]
+    assert (data["market"], data["currency"], data["limits"]) == ("overseas", "USD", None)
+    assert result["data"]["outcome"] == "applied"
+    assert window.messages == [
+        "해외 한도를 바꿉니다. 하루 손실 없음→1000달러, 종목별 최대 없음→2계약, "
+        "1회 최대 없음→1계약. 승인할까요?"
+    ]
+    assert after["data"]["limits"] == {
+        "daily_loss": "1000",
+        "max_position": 2,
+        "max_order_qty": 1,
+        "options": None,
+    }
+    assert limits.get(world.conn, me(world), "overseas") == RiskLimits(Decimal(1000), 2, 1)
+    assert stored(world) == CURRENT
+
+
+def test_domestic_limits_say_krw(serve: Serve) -> None:
+    result = run(serve, fresh(), "get_risk_limits", {})
+
+    assert (result["data"]["market"], result["data"]["currency"]) == ("domestic", "KRW")
+
+
+def test_overseas_takes_no_option_limits(serve: Serve) -> None:
+    world = fresh()
+    window = Window("accept")
+    args = {**OVERSEAS_ARGS, "market": "overseas", "options": OPTION_ARGS}
+
+    result = run(serve, world, "set_risk_limits", args, window)
+
+    assert result["error"]["code"] == "INVALID_INPUT"
+    assert "options" in result["error"]["message"]
+    assert window.messages == []
+    assert limits.get(world.conn, me(world), "overseas") is None
 
 
 def test_first_time_accepted_in_the_window_applies(serve: Serve) -> None:
@@ -154,7 +190,7 @@ def test_first_time_accepted_in_the_window_applies(serve: Serve) -> None:
     assert "approval_url" not in result["data"]
     assert stored(world) == CURRENT
     assert window.messages == [
-        "한도를 바꿉니다. 하루 손실 없음→100000원, 종목별 최대 없음→3계약, "
+        "국내 한도를 바꿉니다. 하루 손실 없음→100000원, 종목별 최대 없음→3계약, "
         "1회 최대 없음→2계약. 승인할까요?"
     ]
 
@@ -407,7 +443,7 @@ def test_first_time_option_limits_ask_the_window_even_with_futures_unchanged(
     assert result["data"]["outcome"] == "applied"
     assert stored(world) == WITH_OPTIONS
     assert window.messages == [
-        "한도를 바꿉니다. 하루 손실 100000→100000원, 종목별 최대 3→3계약, "
+        "국내 한도를 바꿉니다. 하루 손실 100000→100000원, 종목별 최대 3→3계약, "
         "1회 최대 2→2계약, 옵션 하루 프리미엄 없음→500000원, 옵션 전체 최대 없음→10계약, "
         "옵션 매도 최대 없음→2계약. 승인할까요?"
     ]
@@ -621,7 +657,7 @@ def test_first_combo_limit_asks_the_window_and_applies_on_accept(serve: Serve) -
     assert result["data"]["outcome"] == "applied"
     assert stored(world) == WITH_COMBO
     assert window.messages == [
-        "한도를 바꿉니다. 하루 손실 100000→100000원, 종목별 최대 3→3계약, "
+        "국내 한도를 바꿉니다. 하루 손실 100000→100000원, 종목별 최대 3→3계약, "
         "1회 최대 2→2계약, 옵션 하루 프리미엄 500000원→500000원, 옵션 전체 최대 10계약→10계약, "
         "옵션 매도 최대 2계약→2계약, 묶음 최대 손실 없음→300000원. 승인할까요?"
     ]

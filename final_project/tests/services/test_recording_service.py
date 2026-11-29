@@ -30,7 +30,7 @@ def test_the_limit_counts_recording_and_strategies_together(tmp_path: Path) -> N
     user = users.get_or_create(world.conn, "g-admin", "admin@example.com", world.clock())
     asyncio.run(world.store.register(user, "domestic", Credentials("fake-key", "fake-secret")))
     master = DomesticMaster(world.clock, transport=httpx2.MockTransport(world.master))
-    queries = QueryService(DomesticMarket(world.pool, master, world.clock))
+    queries = QueryService({"domestic": DomesticMarket(world.pool, master, world.clock)})
     service = RecordingService(world.conn, world.recorder, queries, world.models, "")
     # 전략이 SYM 체결과 다른 18건을 받는다: 19건.
     owned = {TICK} | {Sub(f"B{n:03d}C000", "tick") for n in range(MAX_SUBSCRIPTIONS - 2)}

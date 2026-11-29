@@ -337,7 +337,7 @@ class RunMarket:
 
         종목이 없으면 UnknownSymbol, 마스터를 못 받으면 Unavailable.
         """
-        contract = await self.queries.contract(symbol)
+        contract = await self.queries.contract(user_id, "domestic", symbol)
         rules = await self.products.rules_for(user_id, contract)
         if rules is None:
             return None
@@ -345,7 +345,7 @@ class RunMarket:
         return SymbolInfo(terms, rules.session, contract.info())
 
     async def account(self, user_id: UserId) -> AccountState:
-        return await self.queries.account(user_id)
+        return await self.queries.account(user_id, "domestic")
 
     async def bars(
         self,
@@ -355,7 +355,8 @@ class RunMarket:
         period: tuple[date, date],
         limit: int,
     ) -> list[Candle]:
-        series = await self.queries.candle_series(user_id, symbol, interval, period, limit)
+        contract = await self.queries.contract(user_id, "domestic", symbol)
+        series = await self.queries.candle_series(user_id, contract, interval, period, limit)
         return series.candles
 
     async def orders(self, user_id: UserId) -> list[NHOrder]:

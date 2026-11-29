@@ -18,6 +18,7 @@ WINDOW_SECONDS = 1.0
 PER_SECOND: dict[Grade, int] = {"quote": 10, "account": 10, "order": 5, "default": 3}
 
 _DOMESTIC = "/trade/v1/domestic/"
+_OVERSEAS = "/trade/v1/overseas/"
 GRADES: dict[str, Grade] = {
     "/auth-service/v1/token": "default",
     "/auth-service/v1/revoke": "default",
@@ -53,6 +54,24 @@ GRADES: dict[str, Grade] = {
         _DOMESTIC + name: "order"
         for name in ("order", "modify", "cancel", "order-night", "modify-night", "cancel-night")
     },
+    # 해외(M8)가 쓰는 경로만. 등급은 명세 overseas_<이름>.md의 "API 요청 제한" 줄
+    # (product-expiry는 20행, 나머지는 16행). 주문·정정·취소는 order 하나다.
+    **{_OVERSEAS + name: "quote" for name in ("price", "bid-price", "chart-minute", "chart-daily")},
+    **{
+        _OVERSEAS + name: "account"
+        for name in (
+            "product-detail",
+            "product-expiry",
+            "market-operations",
+            "deposit",
+            "open-interest",
+            "orderable-quantity",
+            "order-history",
+            "order-error",
+            "cumulative-pl",
+        )
+    },
+    _OVERSEAS + "order": "order",
 }
 
 

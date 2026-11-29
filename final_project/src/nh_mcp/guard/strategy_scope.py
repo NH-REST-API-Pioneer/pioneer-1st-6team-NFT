@@ -22,6 +22,7 @@ from nh_mcp.domain import (
     ScopeDecision,
     ScopeInput,
     Unbounded,
+    money,
 )
 from nh_mcp.guard.risk import premium
 
@@ -157,9 +158,9 @@ def _check_premium(inp: ScopeInput) -> Block | None:
         return None
     return (
         SCOPE_PREMIUM,
-        f"이 전략의 하루 옵션 프리미엄 {_plain(cap)}원을 넘습니다. "
+        f"이 전략의 하루 옵션 프리미엄({money(cap, inp.currency)})을 넘습니다. "
         f"오늘 이 전략의 매수(체결과 미체결) {_plain(spent)} + 이번 주문 {_plain(cost)} = "
-        f"{_plain(total)}원.",
+        f"{money(total, inp.currency)}.",
     )
 
 
@@ -169,7 +170,7 @@ def _check_daily_loss(inp: ScopeInput) -> Block | None:
         return SCOPE_DAILY_LOSS, "이 전략의 오늘 손익을 알 수 없어 포지션을 늘리는 주문은 막습니다."
     if pnl > -cap:
         return None
-    return SCOPE_DAILY_LOSS, f"이 전략의 일일 손실 한도 {_plain(cap)}원에 닿았습니다."
+    return SCOPE_DAILY_LOSS, f"이 전략의 일일 손실 한도 {money(cap, inp.currency)}에 닿았습니다."
 
 
 def _first_block(inp: ScopeInput) -> Block | None:

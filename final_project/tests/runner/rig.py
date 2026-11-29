@@ -577,7 +577,9 @@ class Rig:
         for user, key in ((self.user, KEY_A), (self.other, KEY_B)):
             asyncio.run(self.keys.register(user, "domestic", Credentials(key, "secret-" + key)))
             limits.put(self.conn, user, "domestic", LIMITS, start)
-        self.orders = OrderService(self.conn, self.timer, domestic, products, True)
+        self.orders = OrderService(
+            self.conn, self.timer, {"domestic": domestic}, {"domestic": products}, True
+        )
         combo_deps = ComboDeps(domestic, products, self.orders)
         self.combos = ComboService(self.conn, self.timer, combo_deps, self.timer.sleep, True)
         self.recorder = FakeRecorder(tmp_path)
@@ -587,7 +589,7 @@ class Rig:
         self.options = OptionService(
             self.conn, self.timer, DomesticOptions(self.pool, master, self.timer)
         )
-        market = RunMarket(QueryService(domestic), domestic, products, self.options)
+        market = RunMarket(QueryService({"domestic": domestic}), domestic, products, self.options)
         feeds = LiveFeeds(self.recorder)
         self.deps = Deps(self.conn, self.timer, market, feeds, self.orders, self.combos, used)
         self.runner = Runner(self.deps)

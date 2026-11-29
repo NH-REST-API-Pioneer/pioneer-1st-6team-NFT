@@ -445,4 +445,11 @@ def test_combo_loss_limit_message_shows_the_loss_and_the_limit() -> None:
     block = evaluate_combo(DEBIT_CALL, combo_limits("500000"), True, False)
 
     assert block is not None
-    assert block[1] == "묶음 최대 손실 750000.00원이 묶음 최대 손실 한도 500000원을 넘습니다."
+    assert block[1] == "묶음 최대 손실(750000.00원)이 묶음 최대 손실 한도(500000원)를 넘습니다."
+
+
+def test_combo_loss_limit_message_uses_the_given_currency() -> None:
+    block = evaluate_combo(DEBIT_CALL, combo_limits("500000"), True, False, "USD")
+
+    assert block is not None
+    assert block[1] == "묶음 최대 손실(750000.00달러)이 묶음 최대 손실 한도(500000달러)를 넘습니다."

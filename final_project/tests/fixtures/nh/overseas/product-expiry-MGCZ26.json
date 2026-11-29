@@ -1,0 +1,27 @@
+{
+  "path": "/trade/v1/overseas/product-expiry",
+  "request": {
+    "nxt_key": "",
+    "rem_dy": "99999",
+    "sym": "MGCZ26",
+    "fut_opt_div_cd": ""
+  },
+  "status": 200,
+  "body": {
+    "nxt_key": "",
+    "Occurs1": [
+      {
+        "occurs1_sym": "MGCZ26",
+        "occurs1_lst_sett_dt": "20261229",
+        "occurs1_exch_cd": "CME",
+        "occurs1_exp_dt": "20261130",
+        "occurs1_sett_nm": "인수도",
+        "occurs1_rem_dy": "000000",
+        "occurs1_fst_ntf_dt": "20261130",
+        "occurs1_prd_cd": "MGC",
+        "occurs1_sym_nm": "마이크로 금"
+      }
+    ],
+    "nrec": "0001"
+  }
+}
