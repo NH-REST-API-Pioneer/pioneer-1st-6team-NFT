@@ -19,7 +19,7 @@ from fakes import ADMIN, T0, FakeNH, World, auto_run_on
 from fastmcp import Client
 from mcp_types import Tool
 
-from nh_mcp.domain import KST, ModelHash, RiskLimits
+from nh_mcp.domain import DISCLAIMER, KST, ModelHash, RiskLimits
 from nh_mcp.markets.domestic import CHART_DAILY
 from nh_mcp.markets.domestic_products import PRODUCT_DETAIL
 from nh_mcp.nh.client import Credentials
@@ -167,7 +167,8 @@ def test_end_to_end_backtest_then_preview(serve: Serve) -> None:
     assert backtest["ok"] is True
     assert result["ok"] is True, result
     data = result["data"]
-    assert set(data) == {"confirm_token", "code_hash", "summary", "expires_at"}
+    assert set(data) == {"confirm_token", "code_hash", "summary", "expires_at", "notice"}
+    assert data["notice"] == DISCLAIMER
     assert data["code_hash"] == code_hash(CODE) == backtest["data"]["code_hash"]
     assert data["summary"] == (
         "코스피200 F 202612 일봉 · 1회 1계약 · 최대 2계약 · 하루 10회 · "

@@ -13,7 +13,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from nh_mcp.auth.pages import checked_form, csrf_input, form_field, html_page
 from nh_mcp.auth.web import KEYS_PATH, LOGIN_PATH, LOGOUT_PATH, GoogleWebLogin, WebUser
-from nh_mcp.domain import MARKET_NAMES, Market, UserId
+from nh_mcp.domain import DISCLAIMER, MARKET_NAMES, Market, UserId
 from nh_mcp.keys.service import KeyNotAccepted, KeyStore, KeySummary
 from nh_mcp.nh.client import Credentials
 
@@ -25,6 +25,7 @@ OPTION_SELL_PATH = "/keys/option-sell"
 # 모델 파일 화면(nh_mcp.models.page.MODELS_PATH). keys는 models를 import하지 않는다.
 MODELS_PATH = "/models"
 DELETE_PATH = "/keys/delete"
+REVOKED = "운영자가 모든 키를 폐기했습니다. NH선물에서 APP Key를 다시 발급받아 등록하세요."
 RESULTS = {
     "registered": "키를 등록했습니다.",
     "deleted": "등록한 키를 모두 지웠습니다.",
@@ -99,10 +100,11 @@ def _options_section(user: WebUser, options: bool, sell: bool) -> str:
 def render(
     user: WebUser,
     keys: list[KeySummary],
-    result: str | None,
+    notices: list[str],
     switches: tuple[bool, bool],
     auto_run: bool | None = None,
 ) -> HTMLResponse:
+    """키 화면. notices는 맨 위에 띄울 알림으로, 이 모듈이 정해 둔 문구만 넣는다."""
     rows = "".join(
         f"<tr><td>{MARKET_NAMES[k.market]}</td><td>····{escape(k.app_key_last4)}</td></tr>"
         for k in keys
@@ -112,14 +114,15 @@ def render(
         if keys
         else "<p>등록된 키가 없습니다.</p>"
     )
-    notice = f"<p class='result'>{escape(RESULTS[result])}</p>" if result in RESULTS else ""
+    shown = "".join(f"<p class='result'>{escape(n)}</p>" for n in notices)
     options = "".join(f"<option value='{m}'>{name}</option>" for m, name in MARKET_NAMES.items())
     switch = "" if auto_run is None else _auto_run_section(user, auto_run)
     option_switches = _options_section(user, *switches)
     body = f"""
 <h1>NH선물 모의 키 등록</h1>
 <p>{escape(user.email)} 로 로그인했습니다.</p>
-{notice}
+{shown}
+<p class='note'>{escape(DISCLAIMER)}</p>
 <p class='note'>모의 계좌의 APP Key만 받습니다. 등록할 때 모의 서버에서 토큰이 발급되는지 시험하고,
 통과한 키만 암호화해 저장합니다. 화면에는 끝 4자리만 보여 줍니다.
 키를 AI와의 대화창에 적지 마세요. 대화 기록에 남습니다.</p>
@@ -201,7 +204,10 @@ class KeysPage:
         result = request.query_params.get("result")
         on = None if self._auto_run is None else self._auto_run.is_on(user.user_id)
         switches = self._options.state(user.user_id)
-        return render(user, self._store.summaries(user.user_id), result, switches, on)
+        notices = [REVOKED] if self._store.revoked(user.user_id) else []
+        if result in RESULTS:
+            notices.append(RESULTS[result])
+        return render(user, self._store.summaries(user.user_id), notices, switches, on)
 
     async def register(self, request: Request) -> Response:
         checked = await checked_form(self._login, request)

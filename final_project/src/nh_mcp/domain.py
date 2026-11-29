@@ -17,6 +17,12 @@ type Market = Literal["domestic", "overseas"]
 # 사람이 보는 화면과 승인 문구의 시장 이름.
 MARKET_NAMES: Mapping[Market, str] = {"domestic": "국내", "overseas": "해외"}
 
+# 돈이 걸리는 곳(서버 안내, 주문·묶음·전략 미리보기와 승인 창, 키 등록 화면)에 함께 밝히는 고지.
+DISCLAIMER = (
+    "NH선물 모의 계좌로만 주문합니다. 투자 권유나 자문이 아니며, 전략과 주문의 결과는 사용자 "
+    "책임입니다."
+)
+
 # 로그인한 사용자. 키, 한도, 주문, 전략은 모두 이 값으로 나뉜다.
 UserId = NewType("UserId", int)
 

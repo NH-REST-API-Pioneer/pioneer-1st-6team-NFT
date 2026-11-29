@@ -1,5 +1,6 @@
 """MCP 서버가 실행기를 부르는 클라이언트. 토큰은 예외 메시지와 repr에 넣지 않는다."""
 
+import asyncio
 from dataclasses import dataclass, field, replace
 
 import httpx2
@@ -28,6 +29,8 @@ from nh_mcp.sandbox.wire import (
 # 실행기 쪽 벽시계(70초)보다 길게 둔다. 컨테이너를 띄우고 지우는 시간이 더 든다. 세션을 여는 마감
 # (60초)도 이 안에 든다.
 TIMEOUT_SECONDS = 90.0
+# 상태 점검의 실행기 확인. 이 안에 200이 오지 않으면 실행기가 죽은 것으로 본다.
+HEALTH_TIMEOUT_SECONDS = 3.0
 HTTP_OK = 200
 HTTP_GONE = 404
 HTTP_BUSY = 503
@@ -116,6 +119,16 @@ class SandboxClient:
         except ValueError:
             raise SandboxDown("실행기 응답을 읽지 못했습니다") from None
         return raw
+
+    async def health(self) -> bool:
+        """실행기가 3초 안에 200으로 답하는가. 닿지 못함, 시간 초과, 토큰 거절, 그 밖의 어떤 실패도
+        False다(상태 점검은 모르면 실패로 본다)."""
+        try:
+            async with asyncio.timeout(HEALTH_TIMEOUT_SECONDS):
+                response = await self._call("GET", "/health")
+        except Exception:
+            return False
+        return response.status_code == HTTP_OK
 
     async def run(self, job: SandboxJob) -> SandboxResult:
         raw = await self._answer("POST", "/run", job_to_json(job))

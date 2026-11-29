@@ -21,7 +21,7 @@ from fastmcp import Client
 from fastmcp.client.elicitation import ElicitResult
 from mcp_types import Tool
 
-from nh_mcp.domain import KST, OrderRequest, RiskLimits, UserId
+from nh_mcp.domain import DISCLAIMER, KST, OrderRequest, RiskLimits, UserId
 from nh_mcp.guard.risk import DEMO_ONLY
 from nh_mcp.markets.domestic import (
     CANCEL,
@@ -237,7 +237,8 @@ def test_preview_returns_the_order_and_a_two_minute_token_without_ordering(serve
 
     assert preview["ok"] is True
     data = preview["data"]
-    assert set(data) == {"order", "name", "warnings", "confirm_token", "expires_at"}
+    assert set(data) == {"order", "name", "warnings", "confirm_token", "expires_at", "notice"}
+    assert data["notice"] == DISCLAIMER
     assert data["order"] == {
         "market": "domestic",
         "symbol": SYMBOL,
@@ -282,7 +283,7 @@ def test_the_window_shows_name_side_quantity_and_price_from_the_server(serve: Se
     preview_and_place(serve, shop, window)
 
     (message,) = window.messages
-    for part in (NAME, SYMBOL, "매수", "지정가", "1계약", "784.55"):
+    for part in (NAME, SYMBOL, "매수", "지정가", "1계약", "784.55", DISCLAIMER):
         assert part in message, part
 
 

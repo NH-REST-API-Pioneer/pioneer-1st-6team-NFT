@@ -11,7 +11,7 @@ import httpx2
 
 from nh_mcp.domain import Clock, Market, UserId
 from nh_mcp.keys.vault import Slot, Vault
-from nh_mcp.nh.client import Credentials, NHClient
+from nh_mcp.nh.client import Credentials, NHClient, Observe
 from nh_mcp.store import nh_keys
 
 
@@ -30,11 +30,14 @@ class ClientPool:
         vault: Vault,
         clock: Clock,
         transport: httpx2.AsyncBaseTransport | None = None,
+        observe: Observe | None = None,
     ) -> None:
         self._conn = conn
         self._vault = vault
         self._clock = clock
         self._transport = transport
+        # 클라이언트마다 넘겨 주는 호출 판정 함수(상태 점검의 셈).
+        self._observe = observe
         # (사용자, 시장) → (만들 때의 암호문, 클라이언트)
         self._clients: dict[tuple[UserId, Market], tuple[bytes, NHClient]] = {}
 
@@ -46,13 +49,18 @@ class ClientPool:
             held = None
         if sealed is None:
             raise KeyNotRegistered(market)
+        # 키를 쓴 때. 30일 쓰지 않은 키 정리(services/housekeeping.py)가 본다. 1시간에 한 번만
+        # 적힌다.
+        nh_keys.touch(self._conn, user_id, market, self._clock())
         if held is not None:
             return held[1]
         credentials = Credentials(
             self._vault.unseal(sealed.sealed_app_key, Slot(user_id, market, "app_key")),
             self._vault.unseal(sealed.sealed_app_secret, Slot(user_id, market, "app_secret")),
         )
-        client = NHClient(credentials, self._clock, transport=self._transport)
+        client = NHClient(
+            credentials, self._clock, transport=self._transport, observe=self._observe
+        )
         self._clients[(user_id, market)] = (sealed.sealed_app_key, client)
         return client
 

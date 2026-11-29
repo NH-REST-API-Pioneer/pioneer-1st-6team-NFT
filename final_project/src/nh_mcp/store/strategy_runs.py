@@ -1,9 +1,12 @@
 """자동 실행 기록(M4b): 실행 하나가 `strategy_runs` 한 줄, 그 실행에 일어난 일은 `strategy_events`.
 
 - 켠 뒤에 바뀌지 않는 것(`StrategyRun`)과 바뀌는 칸(상태, 사유, 멈춘 시각, 세션, 마지막 이벤트)을
-  나눠 읽는다. 상태는 `runner/machine.py`의 전이 표를 지나서만 `set_state`로 바꾼다.
+  나눠 읽는다. 상태는 `runner/machine.py`의 전이 표를 지나서만 `set_state`로 바꾼다. 하나 밖은
+  서버를 멈춘 뒤 도는 키 전체 폐기(`ops/revoke_keys.py`)다. 멈추지 않은 실행을 모두 한 트랜잭션에서
+  `stopped(key_revoked)`로 바꾼다(표에 있는 전이다).
 - 모든 조회와 쓰기에 사용자 조건을 건다(안전 불변식 8). 서버가 다시 뜰 때 치울 줄을 찾는
-  `to_clean_up`과, 서버 전체 동시 사용자 수만 세는 `running_users`만 사용자를 가리지 않는다.
+  `to_clean_up`, 서버 전체 동시 사용자 수만 세는 `running_users`, 정리 작업(M10)이 키를 남길
+  사용자를 찾는 `unstopped_users`만 사용자를 가리지 않는다.
 - 기록은 실행마다 최근 MAX_EVENTS개만 남긴다. 제안(suggestion)은 종목마다 가장 최근 것 하나만 두고
   그 수에 세지 않는다(종목은 많아야 25개: 흐름 5개, 옵션 20개).
 """
@@ -42,6 +45,7 @@ type StopReason = Literal[
     "sandbox_failed",
     "invalid_output",
     "key_removed",
+    "key_revoked",
     "unknown_order",
     "combo_partial",
     "server_restart",
@@ -59,6 +63,7 @@ REASONS: tuple[StopReason, ...] = (
     "sandbox_failed",
     "invalid_output",
     "key_removed",
+    "key_revoked",
     "unknown_order",
     "combo_partial",
     "server_restart",
@@ -348,6 +353,14 @@ def running_users(conn: sqlite3.Connection, other_than: UserId) -> int:
     return row[0]
 
 
+def unstopped_users(conn: sqlite3.Connection) -> frozenset[UserId]:
+    """멈추지 않은 실행(`starting`·`running`·`paused`)이 있는 사용자. 모든 사용자에서 id만."""
+    rows = conn.execute(
+        "SELECT DISTINCT user_id FROM strategy_runs WHERE state != 'stopped'"
+    ).fetchall()
+    return frozenset(UserId(int(user_id)) for (user_id,) in rows)
+
+
 def to_clean_up(conn: sqlite3.Connection) -> list[RunRow]:
     """서버가 다시 뜰 때 치울 줄: 돌던 것(`starting`·`running`)과 세션이 남은 것. 모든 사용자."""
     rows = conn.execute(
@@ -398,31 +411,36 @@ def touch(conn: sqlite3.Connection, user_id: UserId, run_id: str, at: datetime) 
 def log(conn: sqlite3.Connection, user_id: UserId, run_id: str, event: RunEvent) -> None:
     """기록 하나를 남긴다. 제안은 그 종목의 옛 제안을 지우고, 나머지는 최근 MAX_EVENTS개만 둔다."""
     with conn:
-        if event.kind == "suggestion":
-            conn.execute(
-                "DELETE FROM strategy_events WHERE user_id = ? AND run_id = ? "
-                "AND kind = 'suggestion' AND symbol IS ?",
-                (user_id, run_id, event.symbol),
-            )
-        conn.execute(
-            "INSERT INTO strategy_events (run_id, user_id, at, kind, symbol, detail) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                run_id,
-                user_id,
-                stamp(event.at),
-                event.kind,
-                event.symbol,
-                _canonical(event.detail),
-            ),
-        )
+        add_event(conn, user_id, run_id, event)
+
+
+def add_event(conn: sqlite3.Connection, user_id: UserId, run_id: str, event: RunEvent) -> None:
+    """`log`와 같되 커밋하지 않는다. 부르는 쪽이 트랜잭션을 쥔다(키 전체 폐기)."""
+    if event.kind == "suggestion":
         conn.execute(
             "DELETE FROM strategy_events WHERE user_id = ? AND run_id = ? "
-            "AND kind != 'suggestion' AND id NOT IN ("
-            "SELECT id FROM strategy_events WHERE user_id = ? AND run_id = ? "
-            "AND kind != 'suggestion' ORDER BY id DESC LIMIT ?)",
-            (user_id, run_id, user_id, run_id, MAX_EVENTS),
+            "AND kind = 'suggestion' AND symbol IS ?",
+            (user_id, run_id, event.symbol),
         )
+    conn.execute(
+        "INSERT INTO strategy_events (run_id, user_id, at, kind, symbol, detail) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            run_id,
+            user_id,
+            stamp(event.at),
+            event.kind,
+            event.symbol,
+            _canonical(event.detail),
+        ),
+    )
+    conn.execute(
+        "DELETE FROM strategy_events WHERE user_id = ? AND run_id = ? "
+        "AND kind != 'suggestion' AND id NOT IN ("
+        "SELECT id FROM strategy_events WHERE user_id = ? AND run_id = ? "
+        "AND kind != 'suggestion' ORDER BY id DESC LIMIT ?)",
+        (user_id, run_id, user_id, run_id, MAX_EVENTS),
+    )
 
 
 def _event(row: tuple[object, ...]) -> RunEvent:

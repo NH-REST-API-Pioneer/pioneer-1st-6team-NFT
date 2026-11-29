@@ -45,7 +45,7 @@ def test_the_table_is_exactly_the_documented_lifecycle() -> None:
     assert TRANSITIONS["starting", "running"] == {None}
     assert TRANSITIONS["running", "stopped"] == stops
     assert TRANSITIONS["running", "paused"] == {"server_restart"}
-    assert TRANSITIONS["paused", "stopped"] == {"user", "key_removed", "expired"}
+    assert TRANSITIONS["paused", "stopped"] == {"user", "key_removed", "key_revoked", "expired"}
 
 
 @pytest.mark.parametrize(

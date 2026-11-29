@@ -40,6 +40,7 @@ from runner.scripts import MINUTE, after_minute, by_minute
 
 from nh_mcp.auth.access import AccessPolicy, make_gate
 from nh_mcp.domain import (
+    DISCLAIMER,
     JsonValue,
     ModelHash,
     OptionLimits,
@@ -461,6 +462,7 @@ def test_the_window_shows_the_stored_scope_and_the_three_accepted_warnings(
         "15:35~15:45",
         f"만기까지 {EXPIRY_WARN_DAYS}일 이하",
         "승인할까요?",
+        DISCLAIMER,
     ):
         assert part in message, part
 
@@ -730,6 +732,25 @@ def test_stop_ends_my_running_run_right_away(serve: Serve, tmp_path: Path) -> No
     assert again["data"] == stopped["data"]
     assert bench.rig.runner.active(bench.rig.user) == []
     assert len(bench.sessions.closed) == 1
+
+
+def test_stopping_a_starting_run_says_so_with_the_starting_rule(
+    serve: Serve, tmp_path: Path
+) -> None:
+    """켜는 중인 전략은 잠깐 뒤 다시 끈다. 상태 점검이 서버 문제로 세지 않게 rule을 단다."""
+    bench = Bench(tmp_path)
+    bench.live(bench.rig.user, "mine", SYMBOL, "starting")
+
+    async def scenario() -> dict[str, Any]:
+        async with bench.client(serve) as call:
+            return await call("stop_strategy", {"run_id": "mine"})
+
+    answer = asyncio.run(scenario())
+
+    assert (answer["error"]["code"], answer["error"]["rule"]) == (
+        "TEMPORARILY_UNAVAILABLE",
+        "starting",
+    )
 
 
 def test_another_users_run_is_the_same_answer_as_no_run(serve: Serve, tmp_path: Path) -> None:

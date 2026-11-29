@@ -67,6 +67,16 @@ def find(conn: sqlite3.Connection, token: str) -> TokenRow | None:
     )
 
 
+def delete_expired(conn: sqlite3.Connection, before: datetime) -> int:
+    """`before`보다 먼저 만료된 토큰을 지우고 지운 수를 돌려준다. 쓴 토큰도 같다.
+
+    정리 작업만 쓴다(사용자를 가로지름).
+    """
+    with conn:
+        cursor = conn.execute("DELETE FROM confirm_tokens WHERE expires_at < ?", (stamp(before),))
+    return cursor.rowcount
+
+
 def consume(
     conn: sqlite3.Connection, token: str, user_id: UserId, purpose: TokenPurpose, now: datetime
 ) -> bool:

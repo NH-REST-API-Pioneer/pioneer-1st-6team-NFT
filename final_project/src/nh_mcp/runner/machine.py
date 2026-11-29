@@ -3,13 +3,14 @@
 ```
 starting ──▶ running ──▶ stopped(사유)
     │           │
-    │           └──▶ paused(server_restart) ──▶ stopped(user·key_removed·expired)
+    │           └──▶ paused(server_restart) ──▶ stopped(user·key_removed·key_revoked·expired)
     ├──▶ paused(server_restart)
     └──▶ stopped(켜다 실패한 사유)
 ```
 
 일시정지는 서버가 다시 뜰 때만 된다. 일시정지에서 다시 돌리는 길은 없다(다시 켜려면 미리보기부터).
-멈춘 실행은 다시 바뀌지 않는다.
+멈춘 실행은 다시 바뀌지 않는다. 키 전체 폐기(`ops/revoke_keys.py`, 서버를 멈춘 뒤)는 이 표의 전이
+(멈추지 않은 상태에서 `stopped(key_revoked)`)를 한 트랜잭션에서 직접 쓴다.
 """
 
 import sqlite3
@@ -29,7 +30,7 @@ TRANSITIONS: dict[tuple[RunState, RunState], frozenset[StopReason | None]] = {
     ("starting", "paused"): _PAUSE,
     ("running", "stopped"): _STOPS,
     ("running", "paused"): _PAUSE,
-    ("paused", "stopped"): frozenset({"user", "key_removed", "expired"}),
+    ("paused", "stopped"): frozenset({"user", "key_removed", "key_revoked", "expired"}),
 }
 
 

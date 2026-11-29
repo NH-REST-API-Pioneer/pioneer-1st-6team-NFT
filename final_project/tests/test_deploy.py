@@ -248,6 +248,41 @@ def test_only_mcp_uses_the_data_volume() -> None:
     assert [n for n in names if any("mcpdata" in ln for ln in service_block(n))] == ["mcp"]
 
 
+def test_mcp_writes_backups_to_a_host_folder_outside_the_volume() -> None:
+    """백업은 볼륨 밖 호스트 폴더(`down -v`에도 남음)에 쓴다. 폴더는 .env에서만 받고, 없으면
+    docker가 root 폴더를 만들지 않게 띄우지 않는다. 컨테이너가 read_only여도 이 폴더는 쓸 수 있어야
+    한다."""
+    mcp = service_block("mcp")
+    start = mcp.index("      - type: bind")
+    item = [line.strip() for line in mcp[start : start + 5]]
+    assert item[0] == "- type: bind"
+    assert re.fullmatch(r"source: \$\{BACKUP_DIR:\?[^}]+\}", item[1]), item[1]
+    assert item[2:] == ["target: /backups", "bind:", "create_host_path: false"]
+    assert not any("/backups" in ln and ":ro" in ln for ln in mcp)
+    # 백업에는 DB와 모델 파일이 들어 있다. mcp 말고는 붙이지 않는다.
+    assert [n for n in service_names() if any("/backups" in ln for ln in service_block(n))] == [
+        "mcp"
+    ]
+
+
+def test_the_backup_folder_owner_is_the_image_account() -> None:
+    """호스트 백업 폴더를 줄 uid는 서버 이미지가 도는 계정의 uid다(문서와 이미지가 같은 값)."""
+    found = re.search(r"useradd [^\n]*--uid (\d+)", DOCKERFILE)
+    assert found is not None
+    owner = f"-o {found[1]} -g {found[1]}"
+    env_example = (ROOT / ".env.example").read_text(encoding="utf-8")
+    assert any(line.startswith("BACKUP_DIR=/") for line in code_lines(env_example))
+    assert owner in env_example and owner in COMPOSE
+
+
+def test_operator_commands_run_in_the_server_image() -> None:
+    """복구·키 폐기는 `docker compose run --rm --no-deps mcp python -m nh_mcp.ops.…`로 돈다.
+    이미지에 ENTRYPOINT가 없어 run의 명령이 CMD를 갈아 끼우고, PATH의 python이 서버와 같은 가상
+    환경이다."""
+    assert not any(line.startswith("ENTRYPOINT") for line in code_lines(DOCKERFILE))
+    assert "PATH=/app/.venv/bin:$PATH" in DOCKERFILE
+
+
 def test_only_the_executor_mounts_the_docker_socket() -> None:
     mounts = [
         name

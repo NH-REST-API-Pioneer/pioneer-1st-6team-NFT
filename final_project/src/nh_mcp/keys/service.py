@@ -16,6 +16,8 @@ from nh_mcp.nh.client import Credentials, NHClient, NHError, Rejected
 from nh_mcp.store import audit, nh_keys
 
 type Verify = Callable[[Credentials], Awaitable[None]]
+# 운영자의 키 전체 폐기 명령이 키가 있던 사용자마다 남기는 감사 행동.
+REVOKED_ACTION = "keys.revoked"
 type Reason = Literal["empty", "rejected", "unverified"]
 
 
@@ -44,6 +46,10 @@ def demo_server_verifier(clock: Clock) -> Verify:
             await client.aclose()
 
     return verify
+
+
+# 서버가 키를 지운 까닭. "unused"는 30일 동안 쓰지 않은 키의 정리(services/housekeeping.py)다.
+type DeleteReason = Literal["unused"]
 
 
 class KeyStore:
@@ -93,9 +99,19 @@ class KeyStore:
                 result.append(KeySummary(market, pair.app_key_last4))
         return result
 
-    def delete_all(self, user_id: UserId) -> None:
+    def revoked(self, user_id: UserId) -> bool:
+        """이 사용자의 마지막 키 감사 행동이 운영자의 키 전체 폐기(`keys.revoked`)인가."""
+        row: tuple[str] | None = self._conn.execute(
+            "SELECT action FROM audit_log WHERE user_id = ? AND action LIKE 'keys.%' "
+            "ORDER BY id DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        return row is not None and row[0] == REVOKED_ACTION
+
+    def delete_all(self, user_id: UserId, reason: DeleteReason | None = None) -> None:
+        """사용자가 지우면 reason 없이, 서버가 지우면 그 까닭을 감사 `keys.deleted`에 남긴다."""
         nh_keys.delete_all(self._conn, user_id)
-        self._audit(user_id, "keys.deleted", {})
+        self._audit(user_id, "keys.deleted", {} if reason is None else {"reason": reason})
 
     def _audit(self, user_id: UserId, action: str, detail: dict[str, JsonValue]) -> None:
         audit.record(self._conn, user_id, action, detail, self._clock())

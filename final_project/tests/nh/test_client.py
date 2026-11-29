@@ -14,6 +14,7 @@ from nh_mcp.nh.client import (
     TOKEN_PATH,
     Credentials,
     NHClient,
+    NHError,
     NoResponse,
     Rejected,
 )
@@ -348,3 +349,83 @@ def test_unknown_api_is_not_called() -> None:
     with pytest.raises(UnknownApi):
         asyncio.run(scenario())
     assert fake.requests == []
+
+
+def observed(
+    fake: FakeNH | Callable[[httpx2.Request], httpx2.Response], raised: list[NHError] | None = None
+) -> list[bool]:
+    """호출 하나를 하고 관찰 함수가 받은 판정을 돌려준다(토큰 발급 포함). 실패는 raised에 담는다."""
+    seen: list[bool] = []
+    time = FakeTime()
+
+    async def scenario() -> None:
+        client = NHClient(
+            Credentials(CANARY_KEY, CANARY_SECRET),
+            Clock(),
+            transport=httpx2.MockTransport(fake),
+            limiter=RateLimiter(monotonic=time.monotonic, sleep=time.sleep),
+            observe=seen.append,
+        )
+        try:
+            await client.post(PRICE_PATH, {})
+        except NHError as exc:
+            if raised is not None:
+                raised.append(exc)
+        finally:
+            await client.aclose()
+
+    asyncio.run(scenario())
+    return seen
+
+
+def test_observer_sees_each_finished_call() -> None:
+    # 토큰 발급과 시세 조회, 둘 다 성공.
+    assert observed(FakeNH([(200, {"last_pric": "1"})])) == [True, True]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        (500, {"errorMessage": "서버 오류"}),
+        (503, {"errorMessage": "점검 중"}),
+    ],
+)
+def test_observer_sees_a_server_error_as_a_failure(reply: Reply) -> None:
+    assert observed(FakeNH([reply])) == [True, False]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        (200, {"errorCode": "ETR029", "errorMessage": "없음"}),  # 본문 오류 코드: 업무 거절
+        (400, {"errorMessage": "잘못된 요청"}),
+        (403, {"errorMessage": "권한 없음"}),
+        (200, ["객체가 아님"]),  # 닿은 서버의 이상한 답
+    ],
+)
+def test_observer_sees_a_refusal_from_a_working_nh_as_an_answer(reply: Reply) -> None:
+    """NH가 답한 거절은 서버 문제가 아니다. 부른 쪽에는 지금처럼 오류로 간다."""
+    raised: list[NHError] = []
+    assert observed(FakeNH([reply]), raised) == [True, True]
+    assert len(raised) == 1
+
+
+def test_observer_sees_a_rejected_key_as_an_answer() -> None:
+    """토큰 발급 거절(키가 틀림)은 사용자 문제다. 다시 받아 보지 않고 한 번만 센다."""
+    fake = FakeNH([], token_replies=[(403, {"errorMessage": "키 오류"})])
+    assert observed(fake) == [True]
+
+
+def test_observer_sees_no_response_as_a_failure() -> None:
+    def timing_out(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == TOKEN_PATH:
+            body = {"access_token": CANARY_TOKEN, "expires_in": "86400"}
+            return httpx2.Response(200, content=json.dumps(body))
+        raise httpx2.ReadTimeout("시간 초과", request=request)
+
+    assert observed(timing_out) == [True, False]
+
+
+def test_observer_counts_a_retried_call_once() -> None:
+    """호출 제한에 걸려 기다렸다가 다시 보낸 것은 호출 하나다. 문 앞의 거절은 실패로 세지 않는다."""
+    assert observed(FakeNH([(429, {}), (200, {"ok": "yes"})])) == [True, True]

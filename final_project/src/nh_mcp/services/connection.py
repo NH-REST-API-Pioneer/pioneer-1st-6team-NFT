@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from nh_mcp.domain import JsonValue, Market, UserId
-from nh_mcp.keys.service import KeyStore
+from nh_mcp.keys.service import DeleteReason, KeyStore
 from nh_mcp.nh.clients import ClientPool
 from nh_mcp.services.recording import RecordingService
 
@@ -37,14 +37,15 @@ class ConnectionService:
         }
         return {"markets": markets, "keys_url": self.keys_url}
 
-    async def disconnect(self, user_id: UserId) -> None:
+    async def disconnect(self, user_id: UserId, reason: DeleteReason | None = None) -> None:
         """저장된 키, 들고 있던 NH 클라이언트(접근토큰), 틱 저장 설정을 함께 없앤다.
 
         자동 실행 전략을 먼저 멈추고(`key_removed`), 저장을 멈춘다(열린 연결로 구독 해제를 보내고
         닫는다). 설정을 지우므로 나중에 새 키를 넣어도 저절로 다시 켜지지 않는다. 저장한 틱은 보관
-        기간까지 남는다. 도구(disconnect_account)와 키 화면의 지우기가 같이 쓴다.
+        기간까지 남는다. 도구(disconnect_account)와 키 화면의 지우기는 reason 없이, 정리 작업은
+        `"unused"`로 부른다(감사 `keys.deleted`에 남는다).
         """
         await self.stop_strategies(user_id)
         await self.recording.stop(user_id)
-        self.store.delete_all(user_id)
+        self.store.delete_all(user_id, reason)
         await self.pool.forget(user_id)

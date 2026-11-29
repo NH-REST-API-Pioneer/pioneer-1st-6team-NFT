@@ -3,15 +3,15 @@ import asyncio
 import httpx2
 import pytest
 from conftest import Serve
-from fakes import World, browser_login
+from fakes import T0, World, browser_login
 
 from nh_mcp.auth.web import LOGIN_PATH, SESSION_COOKIE
-from nh_mcp.domain import UserId
-from nh_mcp.keys.page import DELETE_PATH, REGISTER_PATH
-from nh_mcp.keys.service import Verify
+from nh_mcp.domain import DISCLAIMER, UserId
+from nh_mcp.keys.page import DELETE_PATH, REGISTER_PATH, REVOKED
+from nh_mcp.keys.service import REVOKED_ACTION, Verify
 from nh_mcp.keys.vault import Slot
 from nh_mcp.nh.client import Credentials, NoResponse, Rejected
-from nh_mcp.store import nh_keys
+from nh_mcp.store import audit, nh_keys, users
 
 FAKE_KEY = "fake-app-key-1234"
 FAKE_SECRET = "fake-app-secret-0000"
@@ -142,3 +142,59 @@ def test_delete_removes_the_keys(serve: Serve) -> None:
     assert session.responses["delete"].headers["location"] == "/keys?result=deleted"
     assert "등록된 키가 없습니다." in session.responses["page"].text
     assert session.world.conn.execute("SELECT COUNT(*) FROM nh_keys").fetchone()[0] == 0
+
+
+def revoke_every_key(session: Session, user_id: UserId) -> None:
+    """운영자의 키 전체 폐기 명령이 하는 일 가운데 화면이 보는 것: 키 행 삭제와 감사 행동."""
+    nh_keys.delete_all(session.world.conn, user_id)
+    audit.record(session.world.conn, user_id, REVOKED_ACTION, {}, T0)
+
+
+def test_page_says_it_is_a_tool_for_the_demo_account(serve: Serve) -> None:
+    session = Session(World())
+    asyncio.run(session.run(serve, [("page", "/keys", {})]))
+
+    assert DISCLAIMER in session.responses["page"].text
+
+
+def test_page_tells_the_user_to_reissue_after_the_operator_revoked_every_key(serve: Serve) -> None:
+    session = Session(World())
+    asyncio.run(session.run(serve, [("register", REGISTER_PATH, register_form())]))
+    user_id = UserId(session.user_id())
+    asyncio.run(session.run(serve, [("before", "/keys", {})]))
+    assert REVOKED not in session.responses["before"].text
+
+    revoke_every_key(session, user_id)
+    # 키와 상관없는 감사 행동이 뒤에 와도 안내는 남는다.
+    audit.record(session.world.conn, user_id, "limits.set", {}, T0)
+    asyncio.run(session.run(serve, [("after", "/keys", {})]))
+
+    assert REVOKED in session.responses["after"].text
+    assert "등록된 키가 없습니다." in session.responses["after"].text
+
+
+def test_registering_again_clears_the_revoke_notice(serve: Serve) -> None:
+    session = Session(World())
+    asyncio.run(session.run(serve, [("register", REGISTER_PATH, register_form())]))
+    revoke_every_key(session, UserId(session.user_id()))
+
+    asyncio.run(
+        session.run(
+            serve,
+            [("again", REGISTER_PATH, register_form()), ("page", "/keys?result=registered", {})],
+        )
+    )
+
+    assert REVOKED not in session.responses["page"].text
+    assert "····1234" in session.responses["page"].text
+
+
+def test_someone_elses_revocation_is_not_shown(serve: Serve) -> None:
+    world = World()
+    other = users.get_or_create(world.conn, "g-other", "other@example.com", T0)
+    audit.record(world.conn, other, REVOKED_ACTION, {}, T0)
+    session = Session(world)
+
+    asyncio.run(session.run(serve, [("page", "/keys", {})]))
+
+    assert REVOKED not in session.responses["page"].text

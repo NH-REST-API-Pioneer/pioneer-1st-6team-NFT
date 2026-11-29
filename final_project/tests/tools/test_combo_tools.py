@@ -23,7 +23,7 @@ from mcp_types import Tool
 from option_exchange import Exchange, Placed, Snap, filled, recorded
 
 from nh_mcp.auth.web import KEYS_PATH
-from nh_mcp.domain import OptionLimits, RiskLimits, UserId
+from nh_mcp.domain import DISCLAIMER, OptionLimits, RiskLimits, UserId
 from nh_mcp.markets.domestic import DEPOSIT, ORDER_ERROR, ORDERABLE_QTY
 from nh_mcp.markets.domestic_products import PRODUCT_DETAIL
 from nh_mcp.nh.client import Credentials
@@ -352,7 +352,9 @@ def test_preview_returns_the_structure_legs_in_send_order_and_a_two_minute_token
         "warnings",
         "confirm_token",
         "expires_at",
+        "notice",
     }
+    assert data["notice"] == DISCLAIMER
     assert data["structure"] == "debit_vertical"
     assert data["quantity"] == 2
     assert [(leg["symbol"], leg["side"], leg["price"], leg["filled"]) for leg in data["legs"]] == [
@@ -404,6 +406,7 @@ def test_accepted_in_the_window_sends_the_buy_leg_then_the_sell_leg(serve: Serve
     (message,) = window.messages
     assert "옵션 묶음 주문" in message
     assert "수직 스프레드 매수형" in message
+    assert DISCLAIMER in message
 
 
 def test_declined_in_the_window_sends_nothing_and_burns_the_token(serve: Serve) -> None:

@@ -27,7 +27,7 @@ from nh_mcp.auth.access import AccessPolicy, make_gate
 from nh_mcp.auth.google import google_provider
 from nh_mcp.auth.web import KEYS_PATH, GoogleWebLogin, add_web_login_routes
 from nh_mcp.config import ENV, Settings, load_settings
-from nh_mcp.domain import Clock
+from nh_mcp.domain import DISCLAIMER, Clock
 from nh_mcp.keys.page import AutoRunSwitch, KeysPage, OptionSwitches, add_keys_routes
 from nh_mcp.keys.service import KeyStore, Verify, demo_server_verifier
 from nh_mcp.keys.vault import Vault
@@ -41,7 +41,9 @@ from nh_mcp.markets.overseas_products import OverseasProducts
 from nh_mcp.models.page import MODELS_PATH, ModelsPage, add_models_routes
 from nh_mcp.models.store import ModelStore, remove_drafts
 from nh_mcp.nh.clients import ClientPool
+from nh_mcp.ops.health import add_health
 from nh_mcp.ops.rate_limit import LIMITS, RateLimiter
+from nh_mcp.ops.server_lock import server_lock
 from nh_mcp.prompts import register_prompts
 from nh_mcp.realtime.recorder import Recorder, pool_login
 from nh_mcp.realtime.session import Connect, Link, open_socket
@@ -53,6 +55,7 @@ from nh_mcp.services.backtest import BacktestService, Sources
 from nh_mcp.services.combos import ComboDeps, ComboService, combo_ids
 from nh_mcp.services.connection import ConnectionService
 from nh_mcp.services.holdings import HoldingService
+from nh_mcp.services.housekeeping import Housekeeping
 from nh_mcp.services.limits import APPROVE_PATH, LimitService
 from nh_mcp.services.options import OptionService
 from nh_mcp.services.orders import OrderService
@@ -94,7 +97,16 @@ def build_server(
     lifespan: LifespanCallable[None] | None = None,
 ) -> FastMCP:
     mcp = FastMCP(
-        "nh-futures-mcp", auth=auth, middleware=[AuthMiddleware(auth=gate)], lifespan=lifespan
+        "nh-futures-mcp",
+        instructions=(
+            "NH선물 Open API 모의 서버로 시세·계좌 조회, 주문, 백테스트, 전략 자동 실행을 하는 "
+            "도구입니다. 사용자가 등록 화면에 모의 계좌 키를 등록해야 씁니다. 주문·묶음·전략은 "
+            "미리보기로 점검하고 사용자가 승인한 뒤 확인 토큰으로만 냅니다. "
+            f"{DISCLAIMER}"
+        ),
+        auth=auth,
+        middleware=[AuthMiddleware(auth=gate)],
+        lifespan=lifespan,
     )
 
     @mcp.tool(annotations={"readOnlyHint": True})
@@ -136,6 +148,8 @@ class Parts:
     models: ModelStore
     # 시세 수신기. 만들기만 하고 켜지는 않는다(서버 수명에 맞춰 create_server가 켠다).
     recorder: Recorder
+    # 연결 끊기(키·전략·틱 저장·NH 클라이언트). 정리 작업이 30일 쓰지 않은 키를 이 길로 지운다.
+    connection: ConnectionService
     # 전략 자동 실행기. 주문 스위치가 켜졌을 때만 있다. 서버 수명에 맞춰 수신기 다음에 켠다.
     runner: Runner | None = None
     # 실행 승인·자동 실행 서비스. 주문 스위치가 켜졌을 때만 있다.
@@ -148,7 +162,13 @@ def attach(mcp: FastMCP, wiring: Wiring) -> Parts:
     vault = Vault(wiring.settings.key_encryption_key)
     login = GoogleWebLogin(wiring.settings, wiring.conn, wiring.clock, transport=wiring.google)
     store = KeyStore(wiring.conn, vault, wiring.verify, wiring.clock)
-    pool = ClientPool(wiring.conn, vault, wiring.clock, transport=wiring.nh)
+    sandbox = SandboxClient(
+        wiring.settings.sandbox_url, wiring.settings.sandbox_token, transport=wiring.sandbox
+    )
+    # 로그인 없이 열린 유일한 길 `/healthz`(불변식 10, M10 사람 승인). 실행기 클라이언트는 주문
+    # 스위치와 상관없이 있다(백테스트가 쓴다). NH 클라이언트는 호출 판정만 이 창에 넘긴다.
+    errors = add_health(mcp, wiring.conn, sandbox.health, wiring.clock)
+    pool = ClientPool(wiring.conn, vault, wiring.clock, transport=wiring.nh, observe=errors.nh_call)
     models = ModelStore(wiring.settings.models_dir, wiring.conn, wiring.clock)
     keys_url = wiring.settings.public_base_url + KEYS_PATH
     models_url = wiring.settings.public_base_url + MODELS_PATH
@@ -172,9 +192,6 @@ def attach(mcp: FastMCP, wiring: Wiring) -> Parts:
     recording = RecordingService(wiring.conn, recorder, queries, models, models_url)
     # 틱 표는 하루에 한 번 받아 백테스트와 주문이 나눠 쓴다.
     products = DomesticProducts(pool, wiring.clock)
-    sandbox = SandboxClient(
-        wiring.settings.sandbox_url, wiring.settings.sandbox_token, transport=wiring.sandbox
-    )
     # "옵션"·"옵션 매도" 스위치와 월물 옵션 목록. 백테스트, 실행 승인, 실행기가 같은 것을 쓴다.
     options = OptionService(wiring.conn, wiring.clock, DomesticOptions(pool, master, wiring.clock))
     orders: OrderService | None = None
@@ -241,13 +258,18 @@ def attach(mcp: FastMCP, wiring: Wiring) -> Parts:
     add_limits_routes(mcp, LimitsPage(login, limit_service))
     # 백테스트는 주문을 내지 않으므로 주문 스위치와 상관없이 붙인다. 급히 멈추려면 실행기를 내린다.
     # 틱 실행은 수신기가 저장한 체결·호가를 읽는다(ticks.db는 수신기가 켜질 때 열린다).
-    backtests = BacktestService(
-        wiring.conn,
-        wiring.clock,
-        Sources(queries, products, models, lambda: recorder.store, options),
-        sandbox,
+    register_backtest_tools(
+        mcp,
+        ctx,
+        BacktestService(
+            wiring.conn,
+            wiring.clock,
+            Sources(queries, products, models, lambda: recorder.store, options),
+            sandbox,
+        ),
+        limiter,
+        models_url,
     )
-    register_backtest_tools(mcp, ctx, backtests, limiter, models_url)
     if orders is not None and combos is not None and strategies is not None:
         register_order_tools(mcp, ctx, orders, limiter)
         # 자동 실행 도구도 주문 스위치를 따른다. 사용자가 "자동 실행" 묶음을 켰을 때만 보인다.
@@ -264,7 +286,7 @@ def attach(mcp: FastMCP, wiring: Wiring) -> Parts:
         HoldingService(wiring.conn, markets),
         OrderSources(partial(combo_ids, wiring.conn), None if orders is None else orders.reconcile),
     )
-    return Parts(login, store, pool, models, recorder, runner, strategies)
+    return Parts(login, store, pool, models, recorder, connection, runner, strategies)
 
 
 def create_server(settings: Settings, conn: sqlite3.Connection) -> FastMCP:
@@ -275,16 +297,23 @@ def create_server(settings: Settings, conn: sqlite3.Connection) -> FastMCP:
         # 서버가 도는 동안 시세 수신기를 켜 둔다. 내려갈 때 열린 분까지 저장한다.
         # 자동 실행기는 수신기 다음에 켜고 먼저 내린다. 켤 때 돌던 전략은 일시정지가 되고,
         # 내릴 때는 작업만 멈춘다(다음에 켤 때 일시정지로 바뀐다).
+        # 정리 작업은 끊기(전략 멈춤·틱 저장 멈춤)를 부르므로 둘 다 켠 뒤에 켜고 먼저 내린다.
+        # 무엇보다 먼저 DB 폴더의 서버 잠금을 잡는다. 같은 DB에 서버가 둘이면 전략이 두 번 돌고,
+        # 복구·키 전체 폐기 명령이 도는 중이면 그 명령이 바꾸는 DB를 쓰게 된다. 못 잡으면 켜지
+        # 않는다.
         async with AsyncExitStack() as stack:
+            stack.enter_context(server_lock(settings.db_path.parent))
             await stack.enter_async_context(parts.recorder.running())
             if parts.runner is not None:
                 await stack.enter_async_context(parts.runner.running())
+            await stack.enter_async_context(housekeeping.running(utc_now, wall_sleep))
             yield
 
     mcp = build_server(
         google_provider(settings), make_gate(policy, conn, utc_now), lifespan=lifespan
     )
     parts = attach(mcp, Wiring(settings, conn, utc_now, demo_server_verifier(utc_now)))
+    housekeeping = Housekeeping(conn, parts.connection)
     return mcp
 
 

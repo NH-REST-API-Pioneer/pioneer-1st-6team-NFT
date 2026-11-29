@@ -1,5 +1,5 @@
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -75,3 +75,34 @@ def test_replaced_or_deleted_key_drops_the_old_client() -> None:
     s.store.delete_all(s.a)
     with pytest.raises(KeyNotRegistered):
         asyncio.run(first())
+
+
+def test_using_a_key_is_written_at_most_once_an_hour_and_only_for_that_user() -> None:
+    now = [NOW]
+    conn = db.connect(":memory:")
+    vault = Vault(bytes(32))
+    store = KeyStore(conn, vault, accept, lambda: now[0])
+    pool = ClientPool(conn, vault, lambda: now[0])
+    a = users.get_or_create(conn, "g-a", "a@example.com", NOW)
+    b = users.get_or_create(conn, "g-b", "b@example.com", NOW)
+    for user in (a, b):
+        asyncio.run(store.register(user, "domestic", Credentials("fake-key-aaaa", "fake-secret")))
+
+    def last_used(user: UserId) -> str:
+        row: tuple[str] = conn.execute(
+            "SELECT last_used_at FROM nh_keys WHERE user_id = ?", (user,)
+        ).fetchone()
+        return row[0]
+
+    def use_at(moment: datetime) -> str:
+        now[0] = moment
+        asyncio.run(pool.client_for(a, "domestic"))
+        return last_used(a)
+
+    hour, tick = timedelta(hours=1), timedelta(microseconds=1)
+    # 등록할 때 적힌 값(save와 같은 isoformat)이 한 시간 동안 그대로다.
+    assert use_at(NOW + hour) == NOW.isoformat()
+    assert use_at(NOW + hour + tick) == (NOW + hour + tick).isoformat()
+    assert use_at(NOW + 2 * hour) == (NOW + hour + tick).isoformat()
+    assert use_at(NOW + 2 * hour + 2 * tick) == (NOW + 2 * hour + 2 * tick).isoformat()
+    assert last_used(b) == NOW.isoformat()

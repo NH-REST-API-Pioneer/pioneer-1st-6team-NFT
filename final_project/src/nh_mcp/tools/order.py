@@ -13,7 +13,7 @@ import mcp_types
 from fastmcp import Context, FastMCP
 
 from nh_mcp import envelope
-from nh_mcp.domain import KST, JsonValue, Market, OrderRequest, OrderType, Side
+from nh_mcp.domain import DISCLAIMER, KST, JsonValue, Market, OrderRequest, OrderType, Side
 from nh_mcp.ops.rate_limit import ORDER_BUCKET, PREVIEW_BUCKET, RateLimiter
 from nh_mcp.services.orders import OPTION_ACTIONS, OptionTerms, OrderService
 from nh_mcp.tools.approval import ask
@@ -132,6 +132,7 @@ def register_order_tools(
         쓰지 않을 때: 시세만 궁금할 때는 get_quote, 잔고는 get_account.
         다음: 결과의 주문 내용(종목명, 매수/매도, 수량, 가격, 경고)을 사용자에게 보여 주고
         승인을 받은 뒤 place_order(confirm_token). 토큰은 2분 동안 한 번만 쓸 수 있다.
+        notice(고지)도 사용자에게 그대로 보여 준다.
         order: {"symbol", "side", "type", "quantity", "price"}.
         symbol은 search_symbol(선물)이나 get_option_chain(옵션) 결과의 코드만 쓴다. 코드를 추측해서
         만들지 않는다. 옵션이면 결과에 option{action, label, premium}이 더 있다. action은
@@ -167,6 +168,7 @@ def register_order_tools(
                 "warnings": list[JsonValue](preview.warnings),
                 "confirm_token": preview.confirm_token,
                 "expires_at": preview.expires_at.astimezone(KST).isoformat(timespec="seconds"),
+                "notice": DISCLAIMER,
             }
             if preview.option is not None:
                 data["option"] = _option_data(preview.option)
@@ -195,7 +197,7 @@ def register_order_tools(
             pending = await orders.pending(user_id, confirm_token)
         except Exception as exc:
             return ctx.failed(exc)
-        approval = await ask(context, "order", pending.message, pending.state)
+        approval = await ask(context, "order", f"{pending.message}\n\n{DISCLAIMER}", pending.state)
         if isinstance(approval, mcp_types.InputRequiredResult):
             return approval
 

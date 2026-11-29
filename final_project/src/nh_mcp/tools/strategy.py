@@ -21,6 +21,7 @@ from pydantic import ConfigDict, WithJsonSchema, with_config
 
 from nh_mcp import envelope
 from nh_mcp.domain import (
+    DISCLAIMER,
     KST,
     JsonValue,
     OnExpiry,
@@ -30,6 +31,7 @@ from nh_mcp.domain import (
     StrategyScope,
     option_set_data,
 )
+from nh_mcp.ops.health import STARTING
 from nh_mcp.ops.rate_limit import ORDER_BUCKET, PREVIEW_BUCKET, RateLimiter
 from nh_mcp.services.backtest import streams_data
 from nh_mcp.services.runs import STRATEGY_OPTIONS, Liquidation, StartRefused
@@ -142,6 +144,11 @@ _REASONS: dict[StopReason, str] = {
     "sandbox_failed": "전략 코드나 격리 환경이 실패해 멈췄습니다(events의 stop 기록에 사유).",
     "invalid_output": "전략 코드가 계약에 맞지 않는 출력을 내 멈췄습니다(events의 stop 기록).",
     "key_removed": "NH 키를 지워 멈췄습니다.",
+    "key_revoked": (
+        "운영자가 서버를 멈추고 모든 NH 키를 폐기해 멈췄습니다. NH에 걸린 미체결 주문은 취소하지 "
+        "못했고 남은 포지션도 정리하지 않았습니다. NH선물에서 APP Key를 다시 발급받아 등록 화면에 "
+        "넣은 뒤 get_account·get_orders로 확인하세요."
+    ),
     "unknown_order": (
         "결과를 모르는 주문이 생겨 멈췄습니다. 다시 주문하지 말고 get_orders로 확인하세요."
     ),
@@ -390,7 +397,8 @@ def _failed(ctx: ToolContext, exc: Exception) -> envelope.Response:
     fixed = _FIXED.get(type(exc))
     if fixed is not None:
         code, message, retryable = fixed
-        return envelope.error(code, message, meta, retryable=retryable)
+        rule = STARTING if isinstance(exc, RunStarting) else None
+        return envelope.error(code, message, meta, retryable=retryable, rule=rule)
     match exc:
         case StartRefused(rule=rule, message=message):
             code, retryable = _REFUSALS.get(rule, ("RISK_BLOCKED", False))
@@ -437,7 +445,7 @@ def register_strategy_tools(
         옵션 매도 허용. 최대 손실이 한정된 combo의 파는 다리는 false여도 낸다), "premium_daily": 이
         전략의 하루 옵션 매수 프리미엄 상한(원, 숫자만 쓴 문자열)}. 옵션 전략은 on_expiry가
         "liquidate"이고 expires_at 날짜(KST)가 옵션 만기일보다 앞서야 한다.
-        다음: 응답의 summary를 사용자에게 그대로 보여 주고 승인을 받은 뒤
+        다음: 응답의 summary와 notice(고지)를 사용자에게 그대로 보여 주고 승인을 받은 뒤
         start_strategy(confirm_token). 토큰은 2분 동안 한 번만 쓸 수 있다.
         막히면 error.code가 LIMITS_NOT_SET(한도 없음, 옵션 전략은 옵션 한도도),
         RISK_BLOCKED(error.rule이 auto_run_off·options_off·option_sell_off(사용자가 등록 화면에서
@@ -463,6 +471,7 @@ def register_strategy_tools(
             "code_hash": result.code_hash,
             "summary": result.summary,
             "expires_at": _kst(result.expires_at),
+            "notice": DISCLAIMER,
         }
         return envelope.ok(data, ctx.meta())
 
@@ -502,7 +511,9 @@ def register_strategy_tools(
             pending = await strategies.pending_start(user_id, confirm_token)
         except Exception as exc:
             return _failed(ctx, exc)
-        approval = await ask(context, "strategy", pending.message, pending.state)
+        approval = await ask(
+            context, "strategy", f"{pending.message}\n\n{DISCLAIMER}", pending.state
+        )
         if isinstance(approval, mcp_types.InputRequiredResult):
             return approval
         try:

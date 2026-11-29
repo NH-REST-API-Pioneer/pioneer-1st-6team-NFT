@@ -14,7 +14,16 @@ from fastmcp import Context, FastMCP
 from pydantic import ConfigDict, with_config
 
 from nh_mcp import envelope
-from nh_mcp.domain import KST, ComboRequest, JsonValue, Leg, Side, Unbounded, UserId
+from nh_mcp.domain import (
+    DISCLAIMER,
+    KST,
+    ComboRequest,
+    JsonValue,
+    Leg,
+    Side,
+    Unbounded,
+    UserId,
+)
 from nh_mcp.ops.rate_limit import ORDER_BUCKET, PREVIEW_BUCKET, RateLimiter
 from nh_mcp.services.combos import LEGS, ComboPreview, ComboResult, ComboService, LegResult
 from nh_mcp.services.orders import SIDE_NAMES
@@ -111,6 +120,7 @@ def _preview_data(preview: ComboPreview) -> dict[str, JsonValue]:
         "warnings": list[JsonValue](preview.warnings),
         "confirm_token": preview.confirm_token,
         "expires_at": preview.expires_at.astimezone(KST).isoformat(timespec="seconds"),
+        "notice": DISCLAIMER,
     }
 
 
@@ -191,6 +201,7 @@ def register_combo_tools(
         쓰지 않을 때: 한 종목 주문은 preview_order. 옵션 시세와 종목코드는 get_option_chain.
         다음: 결과의 구조, 다리 순서, 순가격, 최대 손실, 경고를 사용자에게 보여 주고 승인을 받은 뒤
         place_combo(confirm_token). 토큰은 2분 동안 한 번만 쓸 수 있다.
+        notice(고지)도 사용자에게 그대로 보여 준다.
         combo와 resume 중 하나만 넣는다.
         combo: {"legs": [{"symbol", "side", "price"}, {...}], "quantity", "slippage"}. 다리는 2개.
         symbol은 get_option_chain 결과의 종목코드만 쓴다. 코드를 추측해서 만들지 않는다.
@@ -244,7 +255,7 @@ def register_combo_tools(
             pending = await combos.pending(user_id, confirm_token)
         except Exception as exc:
             return ctx.failed(exc)
-        approval = await ask(context, "combo", pending.message, pending.state)
+        approval = await ask(context, "combo", f"{pending.message}\n\n{DISCLAIMER}", pending.state)
         if isinstance(approval, mcp_types.InputRequiredResult):
             return approval
 

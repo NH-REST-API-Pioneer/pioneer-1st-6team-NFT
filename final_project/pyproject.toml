@@ -161,7 +161,7 @@ ignore_imports = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "서버·도구·대본·실행기·서비스는 운영자 지표 명령을 부르지 않는다(사용자를 가로질러 읽음)"
+name = "서버·도구·대본·실행기·서비스는 운영자 명령(지표·백업·키 전체 폐기)을 부르지 않는다(사용자를 가로지름)"
 type = "forbidden"
 source_modules = [
     "nh_mcp.server",
@@ -170,9 +170,16 @@ source_modules = [
     "nh_mcp.runner",
     "nh_mcp.services",
 ]
-forbidden_modules = ["nh_mcp.ops.metrics"]
-# 불변식 8(2026-11-29 사람 승인). 지표 명령은 운영자가 서버에서만 돌린다. 사용자에게 남의 값이 나가는
-# 길(도구·대본·서버)이 이 모듈에 닿지 못하게 간접 import도 막는다.
+forbidden_modules = ["nh_mcp.ops.metrics", "nh_mcp.ops.backup", "nh_mcp.ops.revoke_keys"]
+# 불변식 8(2026-11-29 사람 승인, 백업·폐기는 M10). 이 명령들은 운영자가 서버 컨테이너에서만 돌린다.
+# 사용자에게 남의 값이 나가는 길(도구·대본·서버)이 이 모듈들에 닿지 못하게 간접 import도 막는다. 서버가
+# 켤 때 잡는 잠금(`nh_mcp.ops.server_lock`)은 명령과 따로 두어 서버가 import한다.
+
+[[tool.importlinter.contracts]]
+name = "nh는 ops를 import하지 않는다(NH 호출 판정은 서버 조립이 관찰 함수로 넣어 준다)"
+type = "forbidden"
+source_modules = ["nh_mcp.nh"]
+forbidden_modules = ["nh_mcp.ops"]
 
 [[tool.importlinter.contracts]]
 name = "대본은 domain만 import한다(글만 주고 서비스·시장·NH·guard를 부르지 않음)"

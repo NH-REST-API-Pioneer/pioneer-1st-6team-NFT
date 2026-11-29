@@ -226,6 +226,11 @@ class FakeSandbox:
         self.replies.append(answer)
 
     async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/health":
+            # 상태 점검. 일로 기록하지 않는다. down이면 닿지 못한다.
+            if self.down:
+                raise httpx2.ConnectError("실행기에 닿지 못함", request=request)
+            return httpx2.Response(200, content=b'{"status": "ok"}')
         job: dict[str, object] = json.loads(request.content)
         self.jobs.append(job)
         if self.hold is not None:

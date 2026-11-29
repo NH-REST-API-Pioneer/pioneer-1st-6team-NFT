@@ -37,6 +37,15 @@ services:
       - executor
     volumes:
       - mcpdata:/data         # DB와 Google 로그인 상태. `docker compose down -v`를 하면 지워진다.
+      # 백업(python -m nh_mcp.ops.backup)을 쓰는 호스트 폴더. 볼륨 밖이라 `down -v`에도 남는다.
+      # 컨테이너가 read_only여도 이 폴더에는 쓴다. 미리 만들고 이미지의 계정(uid 10001)에 준다:
+      #   sudo install -d -o 10001 -g 10001 -m 700 /srv/nh-mcp-backups
+      # 없으면 docker가 root 폴더를 만들어 백업이 실패하므로, 없을 때는 컨테이너를 띄우지 않는다.
+      - type: bind
+        source: ${BACKUP_DIR:?.env에 BACKUP_DIR을 넣어 주세요}
+        target: /backups
+        bind:
+          create_host_path: false
     init: true
     security_opt:
       - no-new-privileges:true

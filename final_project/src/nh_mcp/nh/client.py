@@ -10,7 +10,7 @@
 """
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import cast
@@ -29,6 +29,7 @@ TOKEN_MARGIN = timedelta(minutes=5)
 HTTP_UNAUTHORIZED = 401
 HTTP_TOO_MANY_REQUESTS = 429
 HTTP_ERROR_FROM = 400
+HTTP_SERVER_ERROR_FROM = 500
 # 토큰을 다시 받으라는 errorCode.
 REISSUE_CODES = frozenset({"EGW018", "EGW052"})
 # 호출 제한에 걸렸다는 errorCode. 게이트웨이에서 막혀 처리되지 않은 요청이다.
@@ -40,6 +41,15 @@ OK_CODES = frozenset({"EGW002", "EGW013", "0"})
 HIDDEN = "***"
 
 type JsonObject = dict[str, JsonValue]
+# NH 호출 하나가 끝날 때 NH가 제대로 답했는지 받는 함수. 무응답과 HTTP 5xx만 False다. 4xx와
+# 본문 오류 코드는 살아 있는 NH의 거절이라 True다. 상태 점검은 사용자 행동이 아니라 서버 문제를
+# 센다.
+# 서버 조립이 상태 점검의 셈을 넣는다. 판정 말고는 넘기지 않는다(키·토큰·경로·본문 없음).
+type Observe = Callable[[bool], None]
+
+
+def _unobserved(_ok: bool) -> None:
+    return None
 
 
 class NHError(Exception):
@@ -97,10 +107,12 @@ class NHClient:
         clock: Clock,
         transport: httpx2.AsyncBaseTransport | None = None,
         limiter: RateLimiter | None = None,
+        observe: Observe | None = None,
     ) -> None:
         self._credentials = credentials
         self._limiter = limiter or RateLimiter()
         self._clock = clock
+        self._observe = observe or _unobserved
         self._http = httpx2.AsyncClient(
             base_url=NH_BASE_URL, transport=transport, timeout=TIMEOUT_SECONDS
         )
@@ -190,6 +202,7 @@ class NHClient:
                 method, path, json=json_body, data=form, headers=headers
             )
         except httpx2.HTTPError:
+            self._observe(False)
             # 원래 예외에는 요청 머리말(토큰)이 달려 있을 수 있어 잇지 않는다.
             raise NoResponse(f"{path} 응답을 받지 못했습니다. 처리됐는지 알 수 없습니다.") from None
         try:
@@ -201,7 +214,11 @@ class NHClient:
     def _accept(self, status: int, body: JsonValue) -> JsonObject:
         code = _error_code(body)
         failed_code = code if code and code not in OK_CODES else ""
-        if status >= HTTP_ERROR_FROM or failed_code:
+        rejected = status >= HTTP_ERROR_FROM or bool(failed_code)
+        # 다시 보내는 요청(토큰 재발급, 호출 제한)은 _call이 여기 오기 전에 걸러서 끝난 호출만 센다.
+        # 5xx가 아닌데 객체가 아닌 본문은 닿은 서버의 이상한 답이라 True다. 부른 쪽에는 오류로 간다.
+        self._observe(status < HTTP_SERVER_ERROR_FROM)
+        if rejected:
             message = body.get("errorMessage") if isinstance(body, dict) else body
             raise Rejected(failed_code or str(status), self._hide(str(message or "")), status)
         if not isinstance(body, dict):

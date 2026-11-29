@@ -12,6 +12,7 @@ from nh_mcp import envelope
 from nh_mcp.auth.access import current_user_id
 from nh_mcp.config import ENV
 from nh_mcp.domain import Clock, JsonValue, UserId
+from nh_mcp.ops.health import RATE_LIMITED
 from nh_mcp.services.backtest import RunnerUnavailable, StrategyFailed, StrategyInvalid
 from nh_mcp.services.combos import NotResumable, UnknownCombo
 from nh_mcp.services.options import OPTION_SWITCH_RULES, UnknownExpiry
@@ -113,6 +114,7 @@ class ToolContext:
             "요청이 너무 잦습니다. 1분쯤 뒤에 다시 시도해 주세요.",
             self.meta(),
             retryable=True,
+            rule=RATE_LIMITED,
         )
 
     async def answer(self, work: Awaitable[dict[str, JsonValue]]) -> envelope.Response:

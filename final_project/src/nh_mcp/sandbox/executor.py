@@ -8,6 +8,8 @@
   또는 {"status": 사유, "detail"}(세션이 끝났다). 넣는 중인 세션에 또 넣으면 409.
 - `DELETE /sessions/{id}`: 닫는다(컨테이너를 지운다).
 - `GET /sessions/{id}`: {"state": "idle" 또는 "feeding"}.
+- `GET /health`: {"status": "ok"}. MCP 서버의 상태 점검(`/healthz`)이 실행기가 살아 있는지
+  본다. 답에 다른 정보는 없다.
 없는 세션(닫았거나 죽었거나 만료됐다)은 404다. 실행기가 다시 시작하면 세션은 하나도 살아남지 않고
 (시작할 때 남은 컨테이너를 모두 지운다) 모든 세션이 404가 된다. MCP 서버는 404를 받으면 그 전략을
 멈춘다.
@@ -360,6 +362,9 @@ def make_app(
             running -= 1
         return JSONResponse(result_to_json(reply))
 
+    async def health(_: Request) -> Response:
+        return _status("ok", 200)
+
     @contextlib.asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncGenerator[None]:
         sweeper = asyncio.create_task(_sweep_forever(sessions, sweep_seconds))
@@ -379,6 +384,7 @@ def make_app(
             Route("/sessions/{session_id}/events", guarded(sessions.feed), methods=["POST"]),
             Route("/sessions/{session_id}", guarded(sessions.close), methods=["DELETE"]),
             Route("/sessions/{session_id}", guarded(sessions.state), methods=["GET"]),
+            Route("/health", guarded(health), methods=["GET"]),
         ],
         lifespan=lifespan,
     )

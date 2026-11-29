@@ -116,3 +116,30 @@ def code_for(conn: sqlite3.Connection, user_id: UserId, key: RunKey) -> str | No
         _key_values(user_id, key),
     ).fetchone()
     return None if row is None else str(row[0])
+
+
+# 멈추지 않은 전략 실행 가운데 이 기록과 사용자·키가 같은 것. 실행 표의 칸은 백테스트 기록과 같은
+# 모양으로 쓴다(`strategy_runs.streams_text`·`_canonical`, 옵션·모델 없음은 NULL).
+_HELD_BY_A_RUN = (
+    "EXISTS (SELECT 1 FROM strategy_runs AS r WHERE r.state != 'stopped' "
+    "AND r.user_id = backtest_runs.user_id AND r.market = backtest_runs.market "
+    "AND r.streams = backtest_runs.streams AND r.options IS backtest_runs.options "
+    "AND r.code_hash = backtest_runs.code_hash AND r.params = backtest_runs.params "
+    "AND r.model_hash IS backtest_runs.model_hash)"
+)
+
+
+def delete_stale(conn: sqlite3.Connection, before: datetime) -> int:
+    """`before`보다 먼저 남긴 기록을 지우고 지운 수를 돌려준다. 정리 작업만 쓴다(사용자를 가로지름).
+
+    멈추지 않은 실행(`starting`·`running`·`paused`)과 사용자·키가 같은 성공 기록은 나이와 상관없이
+    남긴다. 실행이 돌리는 코드 원문은 그 기록에만 있고, 같은 전략을 다시 켜는
+    `has_success`·`code_for`가 그 키로 찾는다.
+    """
+    with conn:
+        cursor = conn.execute(
+            "DELETE FROM backtest_runs WHERE created_at < ? "
+            f"AND NOT (status = ? AND {_HELD_BY_A_RUN})",
+            (stamp(before), SUCCESS),
+        )
+    return cursor.rowcount
