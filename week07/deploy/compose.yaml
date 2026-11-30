@@ -1,6 +1,6 @@
 # NH선물 MCP 서버 배포. 서버 포트는 열지 않는다(ports 없음). 밖에서는 Cloudflare Tunnel로만 들어온다.
 #
-# 실행(final_project 폴더에서):
+# 실행(week07 폴더에서):
 #   docker compose --env-file .env -f deploy/compose.yaml up -d --build
 # Cloudflare 대시보드 > Tunnels > Public Hostname:  mcp.<도메인>  →  Service: HTTP, URL: mcp:8000
 #

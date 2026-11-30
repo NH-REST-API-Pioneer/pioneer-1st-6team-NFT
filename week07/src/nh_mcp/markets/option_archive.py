@@ -4,7 +4,7 @@
 뒤 그날 안에 사람이 한 번 돌린다. 대상은 종목 마스터에서 그 만기의 코스피200 월물 콜·풋 전부와
 같은 만기의 코스피200 선물이고, 기간은 만기 120일 전부터 만기일까지다.
 
-실행(final_project 폴더에서):
+실행(week07 폴더에서):
     uv run --env-file .env python -m nh_mcp.markets.option_archive --expiry 2026-12-10
 
 결과는 `data/option-archive/<만기일>/<종목코드>.json`이다. 다시 돌리면 같은 파일을 덮어쓴다.

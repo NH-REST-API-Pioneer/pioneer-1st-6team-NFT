@@ -194,7 +194,7 @@ uv run --env-file .env python -m nh_mcp.server
 | `cloudflared` | Cloudflare Tunnel. 밖에서 들어오는 길은 이것뿐이다. 공개 호스트 이름을 `http://mcp:8000`으로 보낸다 |
 | `sandbox-image` | 서비스로 뜨지 않는다. 전략 이미지 `nh-mcp-sandbox:latest`를 빌드할 때만 쓴다 |
 
-전략 이미지는 처음 한 번, 그리고 `src/nh_mcp/sandbox/harness.py`나 라이브러리 버전이 바뀔 때 빌드한다. 그다음 서비스를 올린다. `final_project` 폴더에서 실행한다.
+전략 이미지는 처음 한 번, 그리고 `src/nh_mcp/sandbox/harness.py`나 라이브러리 버전이 바뀔 때 빌드한다. 그다음 서비스를 올린다. `week07` 폴더에서 실행한다.
 
 ```
 docker compose -p nh-mcp --env-file .env -f deploy/compose.yaml --profile build build sandbox-image

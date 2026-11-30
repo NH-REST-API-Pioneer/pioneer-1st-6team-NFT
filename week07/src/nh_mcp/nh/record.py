@@ -1,7 +1,7 @@
 """모의 서버 응답을 녹화해 tests/fixtures/nh/domestic/에 저장한다.
 
 조회 API만 녹화한다. 주문 등급 API는 녹화하지 않는다. 실패 응답도 남긴다.
-실행(평일 장중, final_project 폴더에서):
+실행(평일 장중, week07 폴더에서):
     uv run --env-file .env python -m nh_mcp.nh.record --sym <종목코드>
 코스피200 옵션 전광판만(price-all-option-1.json, -2.json, …):
     uv run --env-file .env python -m nh_mcp.nh.record --board <만기일 뒤 6자리, 예 261210>
