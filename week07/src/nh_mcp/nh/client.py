@@ -1,7 +1,8 @@
 """NH선물 REST 호출. 주소는 모의 서버로 고정돼 있고 바꾸는 인자가 없다.
 
 여기서 지키는 것:
-1. 접근토큰을 붙이고, 만료 전에 다시 받는다.
+1. 접근토큰을 붙이고, 만료 전에 다시 받는다. 한 번에 한 호출만 받으러 간다(NH는 발급 중에 온
+   발급 요청을 EAU046으로 거부한다).
 2. HTTP 200이어도 본문의 errorCode로 실패를 판정한다.
 3. 응답을 받지 못한 요청은 다시 보내지 않는다. 처리됐는지 알 수 없기 때문이다.
    문 앞에서 막힌 요청만 다시 보낸다: 토큰이 거절되면 토큰을 다시 받아 한 번,
@@ -9,6 +10,7 @@
 4. APP Key, Secret, 접근토큰은 예외 메시지와 repr에 넣지 않는다.
 """
 
+import asyncio
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -118,6 +120,7 @@ class NHClient:
         )
         self._token: str | None = None
         self._token_until: datetime | None = None
+        self._token_lock = asyncio.Lock()
 
     def __repr__(self) -> str:
         return "NHClient(<hidden>)"
@@ -159,7 +162,9 @@ class NHClient:
             code = _error_code(body)
             if (status == HTTP_UNAUTHORIZED or code in REISSUE_CODES) and not reissued:
                 reissued = True
-                self._token = None
+                # 동시에 거절된 다른 호출이 이미 새로 받았으면 그 토큰을 버리지 않는다.
+                if self._token == token:
+                    self._token = None
                 continue
             limited = status == HTTP_TOO_MANY_REQUESTS or code in RATE_CODES
             if limited and rate_retries < RATE_RETRIES:
@@ -169,23 +174,24 @@ class NHClient:
             return self._accept(status, body), token
 
     async def _ensure_token(self) -> str:
-        now = self._clock()
-        if self._token and self._token_until and now < self._token_until - TOKEN_MARGIN:
-            return self._token
-        form = {
-            "grant_type": "client_credentials",
-            "appkey": self._credentials.app_key,
-            "appsecret": self._credentials.app_secret,
-        }
-        await self._limiter.acquire(grade_of(TOKEN_PATH))
-        status, body = await self._request("POST", TOKEN_PATH, form=form)
-        issued = self._accept(status, body)
-        token, expires_in = issued.get("access_token"), issued.get("expires_in")
-        if not isinstance(token, str) or not token or not isinstance(expires_in, str | int):
-            raise NHError("접근토큰 응답에 토큰이나 만료 시간이 없습니다.")
-        self._token = token
-        self._token_until = now + timedelta(seconds=int(expires_in))
-        return token
+        async with self._token_lock:
+            now = self._clock()
+            if self._token and self._token_until and now < self._token_until - TOKEN_MARGIN:
+                return self._token
+            form = {
+                "grant_type": "client_credentials",
+                "appkey": self._credentials.app_key,
+                "appsecret": self._credentials.app_secret,
+            }
+            await self._limiter.acquire(grade_of(TOKEN_PATH))
+            status, body = await self._request("POST", TOKEN_PATH, form=form)
+            issued = self._accept(status, body)
+            token, expires_in = issued.get("access_token"), issued.get("expires_in")
+            if not isinstance(token, str) or not token or not isinstance(expires_in, str | int):
+                raise NHError("접근토큰 응답에 토큰이나 만료 시간이 없습니다.")
+            self._token = token
+            self._token_until = now + timedelta(seconds=int(expires_in))
+            return token
 
     async def _request(
         self,

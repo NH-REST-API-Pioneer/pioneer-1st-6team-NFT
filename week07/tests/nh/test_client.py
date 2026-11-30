@@ -2,7 +2,7 @@ import asyncio
 import inspect
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs
 
@@ -62,7 +62,11 @@ class Clock:
         return self.now
 
 
-def make(fake: FakeNH | Callable[[httpx2.Request], httpx2.Response], clock: Clock) -> NHClient:
+def make(
+    fake: Callable[[httpx2.Request], httpx2.Response]
+    | Callable[[httpx2.Request], Coroutine[None, None, httpx2.Response]],
+    clock: Clock,
+) -> NHClient:
     return NHClient(
         Credentials(CANARY_KEY, CANARY_SECRET), clock, transport=httpx2.MockTransport(fake)
     )
@@ -116,6 +120,64 @@ def test_token_is_renewed_before_it_expires() -> None:
 
     asyncio.run(scenario())
     assert fake.paths() == [TOKEN_PATH, PRICE_PATH, TOKEN_PATH, PRICE_PATH]
+
+
+class SlowTokenNH:
+    """토큰 발급이 늦게 끝나는 모의 서버. 발급 중에 또 발급을 받으러 오면 NH처럼 EAU046으로
+    거부한다(2026-11-30 배포본에서 동시 호출로 받음). 토큰은 tok-1, tok-2, …로 새로 준다.
+    API 응답은 온 순서대로 0.02초씩 더 늦게 돌려줘서, 늦게 온 거절은 재발급이 끝난 뒤에 닿는다."""
+
+    def __init__(self, reject_token: str | None = None) -> None:
+        self.reject_token = reject_token
+        self.issued = 0
+        self.issuing = False
+        self.answered = 0
+        self.requests: list[httpx2.Request] = []
+
+    async def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        self.requests.append(request)
+        if request.url.path == TOKEN_PATH:
+            if self.issuing:
+                return self._reply({"errorCode": "EAU046", "errorMessage": "처리중"})
+            self.issuing = True
+            await asyncio.sleep(0.01)
+            self.issuing = False
+            self.issued += 1
+            return self._reply({"access_token": f"tok-{self.issued}", "expires_in": "86400"})
+        self.answered += 1
+        await asyncio.sleep(0.02 * self.answered)
+        if request.headers["Authorization"] == f"Bearer {self.reject_token}":
+            return self._reply({"errorCode": "EGW052"})
+        return self._reply({"ok": "yes"})
+
+    def _reply(self, body: JsonValue) -> httpx2.Response:
+        return httpx2.Response(200, content=json.dumps(body).encode())
+
+
+def test_concurrent_calls_share_one_token_issue() -> None:
+    fake = SlowTokenNH()
+
+    async def scenario() -> list[dict[str, JsonValue]]:
+        client = make(fake, Clock())
+        bodies = await asyncio.gather(*(client.post(PRICE_PATH, {}) for _ in range(5)))
+        await client.aclose()
+        return bodies
+
+    assert asyncio.run(scenario()) == [{"ok": "yes"}] * 5
+    assert fake.issued == 1
+
+
+def test_concurrent_rejections_of_one_token_renew_it_once() -> None:
+    fake = SlowTokenNH(reject_token="tok-1")
+
+    async def scenario() -> list[dict[str, JsonValue]]:
+        client = make(fake, Clock())
+        bodies = await asyncio.gather(*(client.post(PRICE_PATH, {}) for _ in range(3)))
+        await client.aclose()
+        return bodies
+
+    assert asyncio.run(scenario()) == [{"ok": "yes"}] * 3
+    assert fake.issued == 2
 
 
 def test_http_200_with_error_code_is_a_failure() -> None:
