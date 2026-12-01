@@ -40,6 +40,23 @@ NOT_ADVICE = "투자 권유가 아니다"
 MOCK_SERVER = "주문은 NH 모의 서버로 나간다"
 TURN_ON_AT_KEYS = "등록 화면(/keys)에서 그 묶음을 켜고"
 HUMAN_APPROVES_LIMITS = "처음 정하기와 올리기는 사람이 승인해야 한다"
+# 찬반 토론: 서브에이전트는 도구 없이 자료만 보고, 메인은 판정하지 않는다(2026-12-01).
+DEBATERS_DO_NOT_SEE_EACH_OTHER = "둘은 서로의 답을 보지 못한다"
+DEBATERS_USE_NO_TOOLS = "도구를 부르지 않는다. 주문, 미리보기, 한도, 전략 켜기는 하지 않는다"
+DEBATERS_INVENT_NO_NUMBERS = "자료에 없는 숫자를 지어내지 않는다"
+ROUNDS_END_AT_TWO = "라운드는 여기서 끝낸다"
+NO_MAIN_VERDICT = "메인이 어느 쪽이 맞다고 정하지 않는다"
+SAY_WHEN_SOLO = "그렇게 했다고 사용자에게 알린다"
+NO_SECRET_TWEAKS = "사용자 몰래 조건을 바꾸지 않는다"
+DEBATE_MUST_SAY = (
+    DEBATERS_DO_NOT_SEE_EACH_OTHER,
+    DEBATERS_USE_NO_TOOLS,
+    DEBATERS_INVENT_NO_NUMBERS,
+    ROUNDS_END_AT_TWO,
+    NO_MAIN_VERDICT,
+    SAY_WHEN_SOLO,
+    NO_SECRET_TWEAKS,
+)
 
 FLOW_MUST_SAY = (
     SHOW_AS_IS,
@@ -52,10 +69,11 @@ FLOW_MUST_SAY = (
     MOCK_SERVER,
     TURN_ON_AT_KEYS,
     HUMAN_APPROVES_LIMITS,
+    *DEBATE_MUST_SAY,
 )
 ROLE_MUST_SAY: Mapping[str, tuple[str, ...]] = {
     "analyst": (NOT_ADVICE, TURN_ON_AT_KEYS),
-    "debate": (NOT_ADVICE,),
+    "debate": (NOT_ADVICE, *DEBATE_MUST_SAY),
     "trader": (
         SHOW_AS_IS,
         APPROVE_FIRST,
