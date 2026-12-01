@@ -137,7 +137,8 @@ def test_candles_merge_and_sort_in_one_short_response(serve: Serve) -> None:
     [(path, sent)] = nh.requests
     assert path == API + "chart-daily"
     assert (sent["nxt_key"], sent["req_qty"], sent["nght_tp"]) == ("99999999", "999", "1")
-    assert (sent["inq_strt_dt"], sent["inq_ed_dt"]) == ("20261101", "20261130")
+    # NH 일봉은 inq_ed_dt로 준 날을 빼고 주므로 끝 날짜에 하루를 더해 보낸다(2026-12-01 측정).
+    assert (sent["inq_strt_dt"], sent["inq_ed_dt"]) == ("20261101", "20261201")
 
 
 def test_candles_reject_bad_period(serve: Serve) -> None:

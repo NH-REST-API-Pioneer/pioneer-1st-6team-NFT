@@ -188,8 +188,11 @@ def test_writes_one_file_per_target_with_contract_info_and_decimal_strings(
     ]
     put = saved(tmp_path, "C016C180")
     assert isinstance(put, dict) and (put["minute"], put["day"]) == ([], [])
-    # 기간은 만기 120일 전부터 만기일까지.
-    assert {(p["inq_strt_dt"], p["inq_ed_dt"]) for p in nh.payloads} == {("20260812", "20261210")}
+    # 기간은 만기 120일 전부터 만기일까지. 일봉은 NH가 끝 날짜를 빼고 주므로 하루를 더해 보낸다.
+    assert {(p["inq_strt_dt"], p["inq_ed_dt"]) for p in nh.payloads} == {
+        ("20260812", "20261210"),
+        ("20260812", "20261211"),
+    }
 
 
 def test_only_chart_queries_are_sent(tmp_path: Path) -> None:

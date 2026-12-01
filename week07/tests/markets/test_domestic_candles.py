@@ -19,7 +19,7 @@ from nh_mcp.domain import KST, UserId
 from nh_mcp.markets import domestic
 from nh_mcp.markets.domestic import CandleSeries, DomesticMarket
 from nh_mcp.markets.domestic_master import DomesticMaster
-from nh_mcp.nh.client import Credentials
+from nh_mcp.nh.client import TOKEN_PATH, Credentials
 from nh_mcp.nh.recording import Fixture, replay_transport
 from nh_mcp.store import users
 
@@ -152,3 +152,66 @@ def test_a_response_shorter_than_the_nh_maximum_is_the_whole_period() -> None:
     assert walk.ends() == ["20261124"]
     assert walk.nh.sent[0]["req_qty"] == "2000"
     assert len(series.candles) == TRIMMED_PAGE
+
+
+class DailyNH(httpx2.AsyncBaseTransport):
+    """일봉을 NH 모의처럼 준다: 시작일은 넣고 끝 날짜(inq_ed_dt)는 빼고, 최근 것부터 한 번에
+    CHART_PAGE_ROWS["day"]행까지. 2026-12-01 21:08 A016C000 측정: 끝 11-27이면 마지막 봉이 11-26,
+    끝 11-28이면 11-27. 1분봉은 끝 날짜를 넣는다."""
+
+    def __init__(self, days: list[date]) -> None:
+        self.days = days
+        self.ends: list[str] = []
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == TOKEN_PATH:
+            body: dict[str, object] = {"access_token": "t", "expires_in": "86400"}
+        else:
+            sent = json.loads(request.content)
+            self.ends.append(sent["inq_ed_dt"])
+            start, end = sent["inq_strt_dt"], sent["inq_ed_dt"]
+            inside = [d for d in self.days if start <= d.strftime("%Y%m%d") < end]
+            rows = [_daily_row(d) for d in sorted(inside, reverse=True)]
+            body = {"Occurs1": rows[: domestic.CHART_PAGE_ROWS["day"]]}
+        return httpx2.Response(200, content=json.dumps(body).encode())
+
+
+def _daily_row(day: date) -> dict[str, str]:
+    price = "780.00"
+    return {
+        "occurs1_ref_dt": day.strftime("%Y%m%d"),
+        "occurs1_open_pric": price,
+        "occurs1_high_pric": price,
+        "occurs1_low_pric": price,
+        "occurs1_close_pric": price,
+        "occurs1_cum_trd_qty": "100",
+    }
+
+
+# 2026-11-10~11-27의 평일.
+TRADING_DAYS = [date(2026, 11, d) for d in (10, 11, 12, 13, 16, 17, 18, 19, 20, 23, 24, 25, 26, 27)]
+
+
+def daily(nh: DailyNH, period: tuple[date, date]) -> CandleSeries:
+    world = World(nh=nh)
+    user = users.get_or_create(world.conn, "g-admin", "admin@example.com", world.clock())
+    asyncio.run(world.store.register(user, "domestic", Credentials("fake-key-1", "x-sec-1")))
+    master = DomesticMaster(world.clock, httpx2.MockTransport(world.master))
+    market = DomesticMarket(world.pool, master, world.clock)
+    return asyncio.run(market.candles(user, SYMBOL, "day", period, 25_000))
+
+
+def test_daily_candles_include_the_end_day() -> None:
+    series = daily(DailyNH(TRADING_DAYS), (date(2026, 11, 20), date(2026, 11, 27)))
+
+    assert [c.at.date() for c in series.candles] == TRADING_DAYS[8:]
+    assert series.complete is True
+
+
+def test_daily_candles_walk_back_without_losing_a_day(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(domestic.CHART_PAGE_ROWS, "day", 4)
+
+    series = daily(DailyNH(TRADING_DAYS), (date(2026, 11, 10), date(2026, 11, 27)))
+
+    assert [c.at.date() for c in series.candles] == TRADING_DAYS
+    assert series.complete is True

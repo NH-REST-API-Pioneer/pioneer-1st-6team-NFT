@@ -7,7 +7,7 @@
 import re
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Literal, Protocol
 
@@ -218,11 +218,14 @@ async def fetch_candles(
 
 
 def _chart_request(symbol: str, interval: Interval, start: date, until: date) -> JsonObject:
+    # 일봉은 inq_ed_dt로 준 날을 빼고 온다(1분봉은 넣는다, 2026-12-01 측정).
+    # 그날까지 받으려고 하루 더한다.
+    last = until if interval == "minute" else until + timedelta(days=1)
     payload: JsonObject = {
         "nght_tp": DAY_SESSION,
         "sym": symbol,
         "inq_strt_dt": start.strftime("%Y%m%d"),
-        "inq_ed_dt": until.strftime("%Y%m%d"),
+        "inq_ed_dt": last.strftime("%Y%m%d"),
         "req_qty": str(CHART_PAGE_ROWS[interval]),
         "nxt_key": CHART_START_KEY,
     }
