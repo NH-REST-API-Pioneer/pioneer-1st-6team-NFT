@@ -305,7 +305,7 @@ git ls-files 'tests/*.py' | xargs cat | wc -l
 
 ### 연결하기
 
-로그인은 Google 계정으로만 합니다. 서버가 가입을 열지 않았으면(`OPEN_SIGNUP=false`) 운영자가 허용한 계정만 들어옵니다.
+로그인은 Google 계정으로만 합니다. 배포 서버는 Google 계정이 있으면 누구나 들어오게 열려 있습니다(`OPEN_SIGNUP=true`). 직접 띄운 서버는 기본값이 `false`라 `ADMIN_EMAILS`의 계정만 들어옵니다.
 
 Claude Code에서는 서버를 추가한 뒤 인증합니다.
 
