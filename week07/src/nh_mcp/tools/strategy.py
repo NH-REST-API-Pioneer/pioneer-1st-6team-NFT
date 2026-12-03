@@ -33,6 +33,7 @@ from nh_mcp.domain import (
 )
 from nh_mcp.ops.health import STARTING
 from nh_mcp.ops.rate_limit import ORDER_BUCKET, PREVIEW_BUCKET, RateLimiter
+from nh_mcp.services.approval import ApprovalUnavailable
 from nh_mcp.services.backtest import streams_data
 from nh_mcp.services.runs import STRATEGY_OPTIONS, Liquidation, StartRefused
 from nh_mcp.services.strategy import (
@@ -85,6 +86,10 @@ TOKEN_INVALID = (
     "내지 않습니다."
 )
 DECLINED = "사용자가 승인하지 않아 전략을 켜지 않았습니다. 이 확인 토큰은 더 쓸 수 없습니다."
+NO_ANSWER = (
+    "승인 창을 띄우지 못했거나 답을 받지 못했습니다. 전략을 켜지 않았습니다. 승인 창을 지원하는 "
+    "클라이언트에서 다시 시도해 주세요."
+)
 NO_RUN = "그 run_id의 전략이 없습니다. get_strategy_status로 내 전략의 run_id를 확인하세요."
 STILL_STARTING = "켜는 중이라 아직 끌 수 없습니다. 몇 초 뒤 stop_strategy를 다시 불러 주세요."
 NEED_RUN_ID = (
@@ -109,6 +114,7 @@ AFTER_STOP = (
 _FIXED: dict[type[Exception], tuple[envelope.ErrorCode, str, bool]] = {
     StrategyTokenInvalid: ("CONFIRM_EXPIRED", TOKEN_INVALID, False),
     StartDeclined: ("CONFIRM_EXPIRED", DECLINED, False),
+    ApprovalUnavailable: ("APPROVAL_UNAVAILABLE", NO_ANSWER, False),
     RunMissing: ("INVALID_INPUT", NO_RUN, False),
     RunStarting: ("TEMPORARILY_UNAVAILABLE", STILL_STARTING, True),
 }
@@ -487,7 +493,8 @@ def register_strategy_tools(
         않는다. 주문 한 건은 preview_order.
         지원하는 클라이언트에서는 서버가 사용자 화면에 승인 창을 띄운다(종목, 범위, 그리고 자동
         모드가 주문마다 묻지 않고 받아들이는 경고: 시장가, 종가 단일가, 만기 임박). 거절하면 켜지
-        않고 그 토큰은 더 쓸 수 없다.
+        않고 그 토큰은 더 쓸 수 없다. 창을 띄우지 못했거나 답 없이 닫히면 error.code가
+        APPROVAL_UNAVAILABLE이고 켜지 않는다.
         자동 모드는 승인 범위 안에서 주문하고, 제안 모드는 목표만 기록한다. 서버는 먼저 알리지
         못하므로 결과는 사용자가 물을 때 get_strategy_status로 본다.
         옵션 전략: 승인 창에 옵션 범위·매도 허용·프리미엄 한도·만료 정리가 보이고, 켤 때 범위로

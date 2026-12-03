@@ -60,6 +60,16 @@ class Window:
         return ElicitResult(action=self.action, content=content)
 
 
+class ClosesFirst(Window):
+    """처음 뜬 창은 답 없이 닫고(cancel), 그다음 창부터는 action대로 답한다."""
+
+    async def __call__(self, message: str, *_: object) -> ElicitResult:
+        if not self.messages:
+            self.messages.append(message)
+            return ElicitResult(action="cancel")
+        return await super().__call__(message)
+
+
 class Desk:
     """주문 스위치를 켠 서버, 키·한도를 정하고 "옵션"을 켠 사용자(admin), 가짜 거래소."""
 
@@ -407,6 +417,27 @@ def test_accepted_in_the_window_sends_the_buy_leg_then_the_sell_leg(serve: Serve
     assert "옵션 묶음 주문" in message
     assert "수직 스프레드 매수형" in message
     assert DISCLAIMER in message
+
+
+def test_a_window_closed_without_an_answer_sends_nothing_and_keeps_the_token(
+    serve: Serve,
+) -> None:
+    desk = Desk()
+    desk.exchange.script = list(BOTH_FILLED)
+    window = ClosesFirst("accept")
+    steps: list[Step] = [
+        ("preview_combo", {"combo": VERTICAL}),
+        ("place_combo", {"confirm_token": "$token"}),
+        ("place_combo", {"confirm_token": "$token"}),
+    ]
+
+    _, closed, again = run(desk, serve, steps, window)
+
+    assert closed["error"]["code"] == "APPROVAL_UNAVAILABLE"
+    assert again["ok"] is True, again
+    assert again["data"]["status"] == "filled"
+    assert len(window.messages) == 2
+    assert [order["sym"] for order in desk.exchange.orders] == [CALL, CALL_730]
 
 
 def test_declined_in_the_window_sends_nothing_and_burns_the_token(serve: Serve) -> None:

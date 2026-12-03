@@ -47,7 +47,7 @@ from nh_mcp.guard.confirm import judge
 from nh_mcp.guard.risk import EXPIRY_WARN_DAYS, LIMITS_NOT_SET, OPTION_SELL_OFF
 from nh_mcp.markets.domestic import DomesticMarket
 from nh_mcp.models.store import ModelStore
-from nh_mcp.services.approval import Approval
+from nh_mcp.services.approval import Approval, ApprovalUnavailable
 from nh_mcp.services.backtest import (
     NO_MODEL,
     STREAM_NAMES,
@@ -582,7 +582,8 @@ class StrategyService:
         return PendingStart(approval_message(approved, ticket.shown), state)
 
     async def start(self, user_id: UserId, token: str, approval: Approval) -> RunRow:
-        """토큰 확인 → (거절이면 소진하고 끝) → 잠금 안에서 다시 검사 → 소진 → 켜기."""
+        """토큰 확인 → (거절이면 소진하고, 답이 없으면 소진하지 않고 끝) → 잠금 안에서 다시 검사
+        → 소진 → 켜기."""
         try:
             ticket = self._ticket(user_id, token)
         except StrategyTokenInvalid as exc:
@@ -590,10 +591,15 @@ class StrategyService:
             raise
         detail = _detail(ticket.approved)
         self._log(user_id, "strategy.approve", detail | {"outcome": approval})
-        if approval == "declined":
-            # AI가 같은 토큰으로 승인 창을 되풀이해 띄우지 못하게 소진한다.
-            confirm_tokens.consume(self._conn, token, user_id, "strategy", self._clock())
-            raise StartDeclined()
+        match approval:
+            case "declined":
+                # AI가 같은 토큰으로 승인 창을 되풀이해 띄우지 못하게 소진한다.
+                confirm_tokens.consume(self._conn, token, user_id, "strategy", self._clock())
+                raise StartDeclined()
+            case "no_answer":
+                raise ApprovalUnavailable()
+            case "approved" | "unsupported":
+                pass
         async with self._lock(user_id):
             try:
                 run_id = await self._start(user_id, token, ticket)

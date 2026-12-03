@@ -114,6 +114,21 @@ def test_first_time_unsupported_issues_a_link_and_stores_nothing() -> None:
     assert s.stored() is None
 
 
+def test_no_answer_from_the_window_issues_a_link_and_stores_nothing() -> None:
+    s = Setup()
+    plan = s.service.plan(s.user, "domestic", CURRENT)
+
+    result = s.service.commit(s.user, "domestic", plan, "no_answer")
+
+    assert result.outcome == "needs_approval"
+    assert result.approval_url is not None
+    assert result.approval_url.startswith(BASE + "/")
+    assert s.stored() is None
+    token = result.approval_url.rsplit("/", 1)[1]
+    assert s.service.approve_link(s.user, token) == "applied"
+    assert s.stored() == CURRENT
+
+
 def test_missing_answer_for_a_change_that_needs_approval_applies_nothing() -> None:
     s = Setup()
     plan = s.service.plan(s.user, "domestic", CURRENT)
@@ -510,6 +525,20 @@ def test_audit_records_a_declined_window_answer() -> None:
     seen = [(action, d["outcome"]) for _, action, d in s.actions()]
 
     assert seen == [("limits.approve", "declined"), ("limits.set", "declined")]
+
+
+def test_audit_tells_a_window_without_an_answer_from_a_client_without_one() -> None:
+    s = Setup()
+    s.service.commit(s.user, "domestic", s.service.plan(s.user, "domestic", CURRENT), "no_answer")
+    s.service.commit(s.user, "domestic", s.service.plan(s.user, "domestic", CURRENT), "unsupported")
+
+    seen = [(action, d["outcome"], d["method"]) for _, action, d in s.actions()]
+
+    assert seen == [
+        ("limits.approve", "no_answer", "window"),
+        ("limits.set", "needs_approval", None),
+        ("limits.set", "needs_approval", None),
+    ]
 
 
 # --- 묶음 최대 손실 한도 (M6) -----------------------------------------------------------

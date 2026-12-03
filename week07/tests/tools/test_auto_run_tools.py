@@ -116,6 +116,16 @@ class Window:
         return ElicitResult(action=self.action, content=content)
 
 
+class ClosesFirst(Window):
+    """처음 뜬 창은 답 없이 닫고(cancel), 그다음 창부터는 action대로 답한다."""
+
+    async def __call__(self, message: str, *_: object) -> ElicitResult:
+        if not self.messages:
+            self.messages.append(message)
+            return ElicitResult(action="cancel")
+        return await super().__call__(message)
+
+
 class Bench:
     """실행기 가짜 위에 자동 실행 도구(와 백테스트 도구)를 붙인 서버. 두 사용자 모두 묶음을 켰다."""
 
@@ -483,7 +493,7 @@ def test_suggest_mode_window_has_no_order_warnings(serve: Serve, tmp_path: Path)
     assert "시장가" not in message
 
 
-@pytest.mark.parametrize("window", [Window("decline"), Window("cancel"), Window("accept", False)])
+@pytest.mark.parametrize("window", [Window("decline"), Window("accept", False)])
 def test_declined_starts_nothing_and_uses_up_the_token(
     serve: Serve, tmp_path: Path, window: Window
 ) -> None:
@@ -503,6 +513,29 @@ def test_declined_starts_nothing_and_uses_up_the_token(
     assert len(window.messages) == 1
     assert bench.token_used(token)
     assert bench.runs() == [] and bench.sessions.opened == []
+
+
+def test_a_window_closed_without_an_answer_starts_nothing_and_keeps_the_token(
+    serve: Serve, tmp_path: Path
+) -> None:
+    bench = Bench(tmp_path)
+    bench.backtested(bench.rig.user)
+    window = ClosesFirst("accept")
+
+    async def scenario() -> tuple[dict[str, Any], int, bool, dict[str, Any]]:
+        async with bench.client(serve, window=window) as call:
+            token, first = await preview_and_start(call)
+            between = (len(bench.runs()), bench.token_used(token))
+            return first, *between, await call("start_strategy", {"confirm_token": token})
+
+    first, runs_between, used_between, again = asyncio.run(scenario())
+
+    assert first["error"]["code"] == "APPROVAL_UNAVAILABLE"
+    assert "전략을 켜지 않았습니다" in first["error"]["message"]
+    assert (runs_between, used_between) == (0, False)
+    assert again["ok"] is True, again
+    assert len(window.messages) == 2
+    assert len(bench.runs()) == 1
 
 
 def test_a_client_without_a_window_still_needs_the_token_and_starts_once(

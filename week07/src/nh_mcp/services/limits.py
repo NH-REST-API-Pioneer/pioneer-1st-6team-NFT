@@ -243,16 +243,25 @@ class LimitService:
     def commit(
         self, user_id: UserId, market: Market, plan: LimitPlan, approval: Approval | None
     ) -> SetResult:
-        """계획을 적용한다. 승인이 필요한데 승인이 없거나 거절이면 적용하지 않는다."""
+        """계획을 적용한다. 승인이 필요한데 승인이 없거나 거절이면 적용하지 않는다.
+
+        창이 없거나 창에서 답을 받지 못하면 웹 승인 링크를 준다. 감사 로그는 창에서 답을 받지
+        못한 것(`limits.approve`의 `no_answer`)과 창이 없는 것(그 행 없음)을 가른다.
+        """
         if not plan.needs_approval:
             return self._apply(user_id, market, plan, "direct")
-        if approval == "approved":
-            return self._apply(user_id, market, plan, "window")
-        if approval == "unsupported":
-            return self._issue_link(user_id, market, plan)
-        # 거절, 그리고 답이 없는 경우(있어서는 안 된다)는 모두 적용하지 않는다.
-        self._record_approve(user_id, market, plan, "declined", "window")
-        return self._finish(user_id, market, plan, "declined")
+        match approval:
+            case "approved":
+                return self._apply(user_id, market, plan, "window")
+            case "unsupported":
+                return self._issue_link(user_id, market, plan)
+            case "no_answer":
+                self._record_approve(user_id, market, plan, approval, "window")
+                return self._issue_link(user_id, market, plan)
+            # 거절, 그리고 묻지도 않은 경우(있어서는 안 된다)는 모두 적용하지 않는다.
+            case "declined" | None:
+                self._record_approve(user_id, market, plan, "declined", "window")
+                return self._finish(user_id, market, plan, "declined")
 
     def approve_link(self, user_id: UserId, token: str) -> LinkOutcome:
         """웹 승인 링크의 승인. 남의 것·없음·만료·이미 씀은 모두 invalid다."""

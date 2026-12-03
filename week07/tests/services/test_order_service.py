@@ -33,7 +33,7 @@ from nh_mcp.markets.domestic import (
 from nh_mcp.markets.domestic_master import DomesticMaster
 from nh_mcp.markets.domestic_products import PRODUCT_DETAIL, DomesticProducts
 from nh_mcp.nh.client import Credentials
-from nh_mcp.services.approval import Approval
+from nh_mcp.services.approval import Approval, ApprovalUnavailable
 from nh_mcp.services.orders import (
     ORDER_TTL,
     ConfirmInvalid,
@@ -447,6 +447,20 @@ def test_declined_consumes_the_token_and_sends_nothing() -> None:
 
     assert s.order_calls() == 0
     assert [d["outcome"] for d in s.audit("order.approve")] == ["declined"]
+
+
+def test_no_answer_sends_nothing_and_keeps_the_token() -> None:
+    s = Setup()
+    token = s.preview().confirm_token
+
+    with pytest.raises(ApprovalUnavailable):
+        s.place(token, "no_answer")
+    assert s.order_calls() == 0
+    stored = s.place(token, "approved")
+
+    assert stored.status == "ACCEPTED"
+    assert s.order_calls() == 1
+    assert [d["outcome"] for d in s.audit("order.approve")] == ["no_answer", "approved"]
 
 
 def test_unsupported_approval_goes_ahead_with_the_token() -> None:

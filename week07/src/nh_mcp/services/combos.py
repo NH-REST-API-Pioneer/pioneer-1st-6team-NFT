@@ -54,7 +54,7 @@ from nh_mcp.guard.env import orders_allowed
 from nh_mcp.guard.risk import DEMO_ONLY, LIMITS_NOT_SET, ORDER_FORMAT
 from nh_mcp.markets.domestic import DomesticMarket, OrderRow
 from nh_mcp.markets.domestic_products import DomesticProducts
-from nh_mcp.services.approval import Approval
+from nh_mcp.services.approval import Approval, ApprovalUnavailable
 from nh_mcp.services.orders import (
     NOT_READ,
     SIDE_NAMES,
@@ -784,7 +784,8 @@ class ComboService:
         return PendingCombo(ticket.combo_id, _message(spec, ticket), state)
 
     async def place(self, user_id: UserId, token: str, approval: Approval) -> ComboResult:
-        """토큰 확인 → (거절이면 소진하고 끝) → 소진 → 묶음 쥐기 → 체결 대조·묶음 규칙 → 다리들.
+        """토큰 확인 → (거절이면 소진하고, 답이 없으면 소진하지 않고 끝) → 소진 → 묶음 쥐기 →
+        체결 대조·묶음 규칙 → 다리들.
 
         다리를 보내기 시작한 뒤에는 어디서 멈춰도 예외 대신 결과(상태와 멈춘 이유)를 돌려준다.
         """
@@ -797,10 +798,15 @@ class ComboService:
             raise
         detail: dict[str, JsonValue] = {"combo_id": ticket.combo_id}
         self._audit(user_id, "combo.approve", detail | {"outcome": approval}, started)
-        if approval == "declined":
-            # AI가 같은 토큰으로 승인 창을 되풀이해 띄우지 못하게 소진한다.
-            confirm_tokens.consume(self._conn, token, user_id, "combo", self._clock())
-            raise NotApproved()
+        match approval:
+            case "declined":
+                # AI가 같은 토큰으로 승인 창을 되풀이해 띄우지 못하게 소진한다.
+                confirm_tokens.consume(self._conn, token, user_id, "combo", self._clock())
+                raise NotApproved()
+            case "no_answer":
+                raise ApprovalUnavailable()
+            case "approved" | "unsupported":
+                pass
         try:
             held = self._claim(user_id, token, ticket)
         except Exception as exc:

@@ -75,7 +75,7 @@ from nh_mcp.markets.domestic_master import MasterUnavailable
 from nh_mcp.nh.client import NHError, Rejected
 from nh_mcp.nh.clients import KeyNotRegistered
 from nh_mcp.nh.limits import UnknownApi
-from nh_mcp.services.approval import Approval
+from nh_mcp.services.approval import Approval, ApprovalUnavailable
 from nh_mcp.services.holdings import HoldingService
 from nh_mcp.services.queries import BrokerRejected, Unavailable, UnknownSymbol, call_nh
 from nh_mcp.store import audit, combos, confirm_tokens, features, limits, orders
@@ -635,7 +635,8 @@ class OrderService:
         )
 
     async def place(self, user_id: UserId, token: str, approval: Approval) -> StoredOrder:
-        """토큰 확인 → (거절이면 소진하고 끝) → 소진 → 다시 검사 → 전송."""
+        """토큰 확인 → (거절이면 소진하고, 답이 없으면 소진하지 않고 끝) → 소진 → 다시 검사
+        → 전송."""
         self._require_enabled()
         started = time.perf_counter_ns()
         try:
@@ -645,10 +646,15 @@ class OrderService:
             raise
         detail: dict[str, JsonValue] = {"order": _order_json(ticket.order)}
         self._audit(user_id, "order.approve", detail | {"outcome": approval}, started)
-        if approval == "declined":
-            # AI가 같은 토큰으로 승인 창을 되풀이해 띄우지 못하게 소진한다.
-            confirm_tokens.consume(self._conn, token, user_id, "order", self._clock())
-            raise NotApproved()
+        match approval:
+            case "declined":
+                # AI가 같은 토큰으로 승인 창을 되풀이해 띄우지 못하게 소진한다.
+                confirm_tokens.consume(self._conn, token, user_id, "order", self._clock())
+                raise NotApproved()
+            case "no_answer":
+                raise ApprovalUnavailable()
+            case "approved" | "unsupported":
+                pass
         async with self._lock(user_id):
             try:
                 if not confirm_tokens.consume(self._conn, token, user_id, "order", self._clock()):

@@ -241,7 +241,8 @@ def register_combo_tools(
 
         preview_combo의 confirm_token만 받는다. 사용자에게 묶음 내용을 보여 주고 승인을 받은 뒤
         부른다. 토큰을 만들어 내지 않는다. 지원하는 클라이언트에서는 서버가 승인 창을 띄운다.
-        거절하면 주문하지 않는다.
+        거절하면 주문하지 않는다. 창을 띄우지 못했거나 답 없이 닫히면 error.code가
+        APPROVAL_UNAVAILABLE이고 주문하지 않는다.
         결과 status: filled(다 체결), partial(일부만 체결), nothing_filled(체결 없음),
         unknown(끝났는지 모르는 다리 주문이 있음). stop_reason은 멈춘 이유, rule은 막은 규칙이다.
         partial이면 next의 완성·되돌리기·유지를 사용자에게 보여 주고 사용자가 고르게 한다.

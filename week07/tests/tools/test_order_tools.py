@@ -98,6 +98,16 @@ class Window:
         return ElicitResult(action=self.action, content=content)
 
 
+class ClosesFirst(Window):
+    """처음 뜬 창은 답 없이 닫고(cancel), 그다음 창부터는 action대로 답한다."""
+
+    async def __call__(self, message: str, *_: object) -> ElicitResult:
+        if not self.messages:
+            self.messages.append(message)
+            return ElicitResult(action="cancel")
+        return await super().__call__(message)
+
+
 class Shop:
     """주문 도구가 켜진 서버, 키를 등록하고 한도를 정한 사용자(admin), 가짜 NH."""
 
@@ -287,7 +297,7 @@ def test_the_window_shows_name_side_quantity_and_price_from_the_server(serve: Se
         assert part in message, part
 
 
-@pytest.mark.parametrize("window", [Window("decline"), Window("cancel"), Window("accept", False)])
+@pytest.mark.parametrize("window", [Window("decline"), Window("accept", False)])
 def test_declined_in_the_window_sends_nothing(serve: Serve, window: Window) -> None:
     shop = Shop()
 
@@ -296,6 +306,27 @@ def test_declined_in_the_window_sends_nothing(serve: Serve, window: Window) -> N
     assert placed["ok"] is False
     assert placed["error"]["code"] == "CONFIRM_EXPIRED"
     assert shop.calls(ORDER) == 0
+
+
+def test_a_window_closed_without_an_answer_sends_nothing_and_keeps_the_token(
+    serve: Serve,
+) -> None:
+    shop = Shop()
+    window = ClosesFirst("accept")
+    steps: list[Step] = [
+        ("preview_order", {"order": BUY}),
+        ("place_order", {"confirm_token": "$token"}),
+        ("place_order", {"confirm_token": "$token"}),
+    ]
+
+    _, closed, again = run(serve, shop, steps, window)
+
+    assert closed["ok"] is False
+    assert closed["error"]["code"] == "APPROVAL_UNAVAILABLE"
+    assert "주문하지 않았습니다" in closed["error"]["message"]
+    assert again["ok"] is True, again
+    assert len(window.messages) == 2
+    assert shop.calls(ORDER) == 1
 
 
 def test_a_declined_token_cannot_be_tried_again(serve: Serve) -> None:

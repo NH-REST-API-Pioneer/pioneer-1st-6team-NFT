@@ -18,6 +18,8 @@ type ErrorCode = Literal[
     "TEMPORARILY_UNAVAILABLE",
     # AI가 짠 전략 코드가 예외를 냈거나 자원 제한을 넘었다. 사유는 rule에 있다.
     "STRATEGY_FAILED",
+    # 승인 창을 띄우지 못했거나 답 없이 닫혔다. 하지 않았고 확인 토큰은 소진하지 않았다.
+    "APPROVAL_UNAVAILABLE",
 ]
 
 

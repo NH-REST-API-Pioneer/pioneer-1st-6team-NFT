@@ -226,6 +226,54 @@ def test_without_a_window_the_answer_is_a_link_and_nothing_is_stored(serve: Serv
     assert stored(world) is None
 
 
+# 2026-12-02 측정: Claude Desktop(Code 탭)이 승인 창 기능을 알리고도 창을 띄우지 않아 해외 한도
+# 처음 정하기가 늘 declined였고 링크도 오지 않았다. 같은 인자로 두 갈래(오류, cancel)를 본다.
+REPRO: dict[str, Any] = {
+    "market": "overseas",
+    "daily_loss": "1",
+    "max_position": 1,
+    "max_order_qty": 1,
+}
+
+
+async def no_window(*_: object) -> ElicitResult:
+    raise RuntimeError("창을 띄우지 못했습니다")
+
+
+async def closed(*_: object) -> ElicitResult:
+    return ElicitResult(action="cancel")
+
+
+@pytest.mark.parametrize(
+    ("handler", "legacy"), [(no_window, True), (closed, True), (closed, False)]
+)
+def test_a_window_that_never_answers_gives_the_link_and_stores_nothing(
+    serve: Serve, handler: object, legacy: bool
+) -> None:
+    world = fresh()
+
+    async def scenario() -> dict[str, Any]:
+        async with (
+            serve(world.mcp) as url,
+            Client(
+                url,
+                auth="admin-token",
+                elicitation_handler=handler,
+                mode="legacy" if legacy else "auto",
+            ) as client,
+        ):
+            content = (await client.call_tool("set_risk_limits", REPRO)).structured_content
+        assert content is not None
+        return content
+
+    result = asyncio.run(scenario())
+
+    assert result["ok"] is True
+    assert result["data"]["outcome"] == "needs_approval"
+    assert result["data"]["approval_url"].startswith("http://localhost:8000/limits/approve/")
+    assert limits.get(world.conn, me(world), "overseas") is None
+
+
 def test_the_link_in_the_response_is_not_in_the_audit_log(serve: Serve) -> None:
     world = fresh()
 

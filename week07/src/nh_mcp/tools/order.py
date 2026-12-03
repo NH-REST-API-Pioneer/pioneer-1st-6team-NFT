@@ -187,6 +187,7 @@ def register_order_tools(
         쓸 때: 사용자가 preview_order 결과의 주문을 내자고 승인했을 때.
         쓰지 않을 때: 주문 내용을 바꾸려면 preview_order를 다시 부른다. 토큰을 만들어 내지 않는다.
         지원하는 클라이언트에서는 서버가 사용자 화면에 승인 창을 띄운다. 거절하면 주문하지 않는다.
+        창을 띄우지 못했거나 답 없이 닫히면 error.code가 APPROVAL_UNAVAILABLE이고 주문하지 않는다.
         다음: 체결 여부는 get_orders. error.code가 UNKNOWN_STATE면 다시 주문하지 말고
         get_orders로 확인한다. CONFIRM_EXPIRED면 preview_order부터 다시 한다.
         """

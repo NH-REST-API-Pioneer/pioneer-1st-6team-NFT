@@ -44,6 +44,7 @@ from nh_mcp.markets.domestic import (
 from nh_mcp.markets.domestic_master import DomesticMaster
 from nh_mcp.markets.domestic_products import PRODUCT_DETAIL, DomesticProducts
 from nh_mcp.nh.client import Credentials
+from nh_mcp.services.approval import ApprovalUnavailable
 from nh_mcp.services.combos import (
     LEASE,
     ComboDeps,
@@ -723,6 +724,21 @@ def test_a_declined_approval_spends_the_token_and_sends_nothing() -> None:
         s.place(token)
 
     assert s.exchange.orders == []
+
+
+def test_no_answer_sends_nothing_and_keeps_the_token() -> None:
+    s = Setup()
+    s.exchange.script = [filled(2, "2.00"), filled(2, "0.97")]
+    token = s.preview().confirm_token
+
+    with pytest.raises(ApprovalUnavailable):
+        asyncio.run(s.service.place(s.user, token, "no_answer"))
+    assert s.exchange.orders == []
+    result = s.place(token)
+
+    assert result.status == "filled"
+    assert len(s.exchange.orders) == 2
+    assert [d["outcome"] for d in s.audited("combo.approve")] == ["no_answer", "approved"]
 
 
 def test_a_token_of_another_purpose_is_refused_both_ways() -> None:

@@ -13,6 +13,7 @@ from nh_mcp.auth.access import current_user_id
 from nh_mcp.config import ENV
 from nh_mcp.domain import Clock, JsonValue, UserId
 from nh_mcp.ops.health import RATE_LIMITED
+from nh_mcp.services.approval import ApprovalUnavailable
 from nh_mcp.services.backtest import RunnerUnavailable, StrategyFailed, StrategyInvalid
 from nh_mcp.services.combos import NotResumable, UnknownCombo
 from nh_mcp.services.options import OPTION_SWITCH_RULES, UnknownExpiry
@@ -77,6 +78,11 @@ _FIXED: dict[type[Exception], tuple[envelope.ErrorCode, str]] = {
     NotApproved: (
         "CONFIRM_EXPIRED",
         "사용자가 승인하지 않아 주문하지 않았습니다. 이 확인 토큰은 더 쓸 수 없습니다.",
+    ),
+    ApprovalUnavailable: (
+        "APPROVAL_UNAVAILABLE",
+        "승인 창을 띄우지 못했거나 답을 받지 못했습니다. 주문하지 않았습니다. 승인 창을 지원하는 "
+        "클라이언트에서 다시 시도해 주세요.",
     ),
     InvalidCancel: (
         "INVALID_INPUT",
