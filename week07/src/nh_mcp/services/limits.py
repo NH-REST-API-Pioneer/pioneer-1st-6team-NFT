@@ -247,6 +247,9 @@ class LimitService:
 
         창이 없거나 창에서 답을 받지 못하면 웹 승인 링크를 준다. 감사 로그는 창에서 답을 받지
         못한 것(`limits.approve`의 `no_answer`)과 창이 없는 것(그 행 없음)을 가른다.
+        거절이어도 결과는 `declined`인 채로 링크를 함께 준다. 창 없이 decline을 보내는 클라이언트가
+        있어(claude.ai 커넥터, 2026-12-03 측정) 사람의 거절과 가를 수 없다. 링크도 사람이 눌러야
+        적용된다.
         """
         if not plan.needs_approval:
             return self._apply(user_id, market, plan, "direct")
@@ -258,8 +261,11 @@ class LimitService:
             case "no_answer":
                 self._record_approve(user_id, market, plan, approval, "window")
                 return self._issue_link(user_id, market, plan)
-            # 거절, 그리고 묻지도 않은 경우(있어서는 안 된다)는 모두 적용하지 않는다.
-            case "declined" | None:
+            case "declined":
+                self._record_approve(user_id, market, plan, approval, "window")
+                return self._issue_link(user_id, market, plan, "declined")
+            # 묻지도 않은 경우(있어서는 안 된다)는 적용하지 않는다.
+            case None:
                 self._record_approve(user_id, market, plan, "declined", "window")
                 return self._finish(user_id, market, plan, "declined")
 
@@ -309,13 +315,19 @@ class LimitService:
             self._record_approve(user_id, market, plan, outcome, method)
         return self._finish(user_id, market, plan, outcome, method)
 
-    def _issue_link(self, user_id: UserId, market: Market, plan: LimitPlan) -> SetResult:
+    def _issue_link(
+        self,
+        user_id: UserId,
+        market: Market,
+        plan: LimitPlan,
+        outcome: SetOutcome = "needs_approval",
+    ) -> SetResult:
         payload = _payload(market, plan.current, plan.requested)
         token, expires_at = confirm_tokens.issue(
             self._conn, NewToken(user_id, "limits", payload), self._clock(), LINK_TTL
         )
         url = f"{self._approve_base_url}/{token}"
-        result = self._finish(user_id, market, plan, "needs_approval")
+        result = self._finish(user_id, market, plan, outcome)
         return replace(result, approval_url=url, expires_at=expires_at)
 
     def _finish(

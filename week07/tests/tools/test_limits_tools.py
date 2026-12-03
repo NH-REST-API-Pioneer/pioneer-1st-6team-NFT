@@ -195,13 +195,18 @@ def test_first_time_accepted_in_the_window_applies(serve: Serve) -> None:
     ]
 
 
-def test_first_time_declined_in_the_window_stores_nothing(serve: Serve) -> None:
+def test_first_time_declined_in_the_window_stores_nothing_but_gives_the_link(
+    serve: Serve,
+) -> None:
     world = fresh()
 
     result = run(serve, world, "set_risk_limits", ARGS, Window("decline"))
 
     assert result["ok"] is True
     assert result["data"]["outcome"] == "declined"
+    assert result["data"]["approval_url"].startswith("http://localhost:8000/limits/approve/")
+    assert "expires_at" in result["data"]
+    assert "approval_url" in result["data"]["message"]
     assert stored(world) is None
 
 

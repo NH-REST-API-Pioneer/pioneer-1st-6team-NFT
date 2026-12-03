@@ -28,7 +28,11 @@ DOMESTIC_OPTIONS = '옵션 한도(options)는 국내(market="domestic")에만 �
 
 _NEXT = {
     "applied": "한도를 적용했습니다.",
-    "declined": "사용자가 거절해 한도를 바꾸지 않았습니다.",
+    "declined": (
+        "승인 창에서 거절 답이 와서 한도를 바꾸지 않았습니다. 창을 띄우지 않고 거절을 보내는 "
+        "클라이언트가 있으니, 사용자가 창을 보지 못했다면 approval_url을 열어 로그인한 뒤 "
+        "승인하라고 안내해 주세요. 사용자가 직접 거절했다면 링크는 쓰지 않아도 됩니다."
+    ),
     "changed": (
         "요청하는 사이 한도가 다른 곳에서 바뀌어 적용하지 않았습니다. "
         "get_risk_limits로 지금 값을 확인하고 다시 요청해 주세요."
@@ -191,8 +195,9 @@ def register_limit_tools(
         낮추기(모든 값이 지금 이하)는 바로 적용된다. 처음 정하거나(옵션 한도나 묶음 한도를 처음
         넣는 것 포함) 하나라도 올리면 서버가 사용자 화면에 승인 창을 띄운다. 창을 못 띄우는
         클라이언트이거나 창에서 답을 받지 못하면 적용하지 않고 outcome이 needs_approval이며
-        approval_url이 온다. 사용자에게 그 링크를 열라고 안내한다. 승인은 AI가 대신할 수 없고,
-        토큰 같은 인자도 없다.
+        approval_url이 온다. 사용자에게 그 링크를 열라고 안내한다. 창에서 거절이 와도 outcome은
+        declined이고 approval_url이 함께 온다(창 없이 거절을 보내는 클라이언트가 있다). 사용자가
+        창을 보지 못했다면 그 링크를 안내한다. 승인은 AI가 대신할 수 없고, 토큰 같은 인자도 없다.
         """
         user_id = ctx.user_id()
         if not limiter.allow(user_id, LIMITS_BUCKET):

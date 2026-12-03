@@ -91,7 +91,9 @@ def test_first_time_approved_applies() -> None:
     assert s.stored() == CURRENT
 
 
-def test_first_time_declined_stores_nothing() -> None:
+def test_first_time_declined_stores_nothing_but_still_gives_the_link() -> None:
+    # claude.ai 커넥터는 창 없이 decline을 보낸다(2026-12-03 배포본 로그). 사람의 거절과 가를 수
+    # 없어 링크를 함께 준다. 링크도 사람이 눌러야 적용된다.
     s = Setup()
     plan = s.service.plan(s.user, "domestic", CURRENT)
 
@@ -99,6 +101,11 @@ def test_first_time_declined_stores_nothing() -> None:
 
     assert result.outcome == "declined"
     assert s.stored() is None
+    assert result.approval_url is not None
+    assert result.approval_url.startswith(BASE + "/")
+    token = result.approval_url.rsplit("/", 1)[1]
+    assert s.service.approve_link(s.user, token) == "applied"
+    assert s.stored() == CURRENT
 
 
 def test_first_time_unsupported_issues_a_link_and_stores_nothing() -> None:
