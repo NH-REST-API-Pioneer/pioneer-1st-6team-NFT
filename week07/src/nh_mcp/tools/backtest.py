@@ -14,6 +14,7 @@ from decimal import Decimal
 from typing import NotRequired, TypedDict, cast
 
 from fastmcp import FastMCP
+from fastmcp.apps import AppConfig
 from pydantic import ConfigDict, with_config
 
 from nh_mcp import envelope
@@ -55,6 +56,7 @@ from nh_mcp.strategies.examples import (
 from nh_mcp.tools.context import DOMESTIC_ONLY, ToolContext, Whole, whole
 from nh_mcp.tools.contract import CONTRACT_URI, contract_text
 from nh_mcp.tools.order import MAX_SYMBOL_LENGTH
+from nh_mcp.tools.report import REPORT_URI, register_report_app
 
 EXAMPLE_URI = "strategy://examples/mean-reversion"
 PAIR_EXAMPLE_URI = "strategy://examples/pair-spread"
@@ -285,6 +287,8 @@ def register_backtest_tools(
     models_url: str,
 ) -> None:
     contract = contract_text(models_url)
+    # 결과 화면(MCP Apps). 백테스트 도구는 주문 스위치와 상관없이 붙으므로 화면도 여기서 붙인다.
+    register_report_app(mcp)
 
     @mcp.resource(CONTRACT_URI, name="strategy-contract", mime_type="text/markdown")
     def strategy_contract() -> str:
@@ -499,6 +503,8 @@ def register_backtest_tools(
         .replace("{max_tick_events}", f"{MAX_TICK_EVENTS:,}")
         .replace("{max_options}", str(MAX_OPTIONS))
     )
-    mcp.tool(annotations={"readOnlyHint": True}, description=inspect.cleandoc(described))(
-        backtest_strategy
-    )
+    mcp.tool(
+        annotations={"readOnlyHint": True},
+        description=inspect.cleandoc(described),
+        app=AppConfig(resource_uri=REPORT_URI),
+    )(backtest_strategy)

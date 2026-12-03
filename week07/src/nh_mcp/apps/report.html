@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>백테스트 결과</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; padding: 12px 16px; background: Canvas; color: CanvasText; font: 14px/1.5 system-ui, sans-serif; }
+  h1 { margin: 0 0 8px; font-size: 15px; }
+  table { border-collapse: collapse; }
+  th, td { padding: 4px 12px 4px 0; text-align: left; }
+  td { font-variant-numeric: tabular-nums; text-align: right; }
+  .error { color: #c62828; }
+</style>
+</head>
+<body>
+<h1>백테스트 결과</h1>
+<p id="status">결과를 기다리는 중입니다.</p>
+<table id="totals" hidden>
+  <tbody>
+    <tr><th>순손익</th><td id="net_pnl"></td></tr>
+    <tr><th>거래 수</th><td id="trades"></td></tr>
+    <tr><th>승률</th><td id="win_rate"></td></tr>
+    <tr><th>최대 낙폭</th><td id="max_drawdown"></td></tr>
+  </tbody>
+</table>
+<script type="module">
+/* EXT_APPS_SDK */
+</script>
+<script type="module">
+const status = document.getElementById("status");
+const won = new Intl.NumberFormat("ko-KR");
+
+// 금액은 서버가 문자열로 준다. 보여 줄 때만 숫자 모양으로 바꾼다.
+function amount(text) {
+  return text == null ? "-" : `${won.format(text)}원`;
+}
+
+function percent(text) {
+  return text == null ? "-" : `${(Number(text) * 100).toFixed(1)}%`;
+}
+
+function envelope(result) {
+  if (result.structuredContent) return result.structuredContent;
+  const [first] = result.content ?? [];
+  return first?.type === "text" ? JSON.parse(first.text) : null;
+}
+
+function show(result) {
+  const answer = envelope(result);
+  if (!answer?.ok) {
+    status.className = "error";
+    status.textContent = answer?.error?.message ?? "결과를 읽지 못했습니다.";
+    return;
+  }
+  const totals = answer.data.totals;
+  document.getElementById("net_pnl").textContent = amount(totals.net_pnl);
+  document.getElementById("trades").textContent = String(totals.trades);
+  document.getElementById("win_rate").textContent = percent(totals.win_rate);
+  document.getElementById("max_drawdown").textContent = amount(totals.max_drawdown);
+  status.hidden = true;
+  document.getElementById("totals").hidden = false;
+}
+
+const app = new globalThis.ExtApps.App({ name: "nh-mcp-report", version: "1" });
+// 결과를 놓치지 않게 연결 전에 건다.
+app.ontoolresult = show;
+await app.connect();
+</script>
+</body>
+</html>
