@@ -310,13 +310,42 @@ def test_a_client_without_a_window_is_logged(caplog: pytest.LogCaptureFixture) -
     assert "unsupported" in line
 
 
-@pytest.mark.parametrize(
-    "answer", [ElicitResult(action="accept", content=YES), ElicitResult(action="decline")]
-)
-def test_a_human_answer_is_not_logged(
-    caplog: pytest.LogCaptureFixture, answer: ElicitResult
-) -> None:
+def test_an_approval_is_not_logged(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.DEBUG):
-        legacy_ask(FakeContext(answer))
+        legacy_ask(FakeContext(ElicitResult(action="accept", content=YES)))
 
     assert warnings_of(caplog) == []
+
+
+# 창 없이 거절을 보내는 클라이언트를 사람의 거절과 가리려고 거절도 까닭을 남긴다(2026-12-03 배포본:
+# 새 코드인데 declined만 오고 로그가 없었다).
+@pytest.mark.parametrize(
+    ("answer", "parts"),
+    [
+        (ElicitResult(action="decline"), ("declined", "cause=decline")),
+        (ElicitResult(action="accept", content={"value": "true"}), ("declined", "not_true:str")),
+        (ElicitResult(action="accept", content={}), ("declined", "not_true:NoneType")),
+    ],
+)
+def test_a_decline_is_logged_with_its_cause(
+    caplog: pytest.LogCaptureFixture, answer: ElicitResult, parts: tuple[str, str]
+) -> None:
+    with caplog.at_level(logging.WARNING):
+        legacy_ask(FakeContext(answer))
+
+    (line,) = warnings_of(caplog)
+    for part in (*parts, "approve", "2025-06-18"):
+        assert part in line, part
+
+
+@pytest.mark.parametrize(("state", "cause"), [(None, "state_missing"), ("other", "state_changed")])
+def test_a_changed_state_is_logged(
+    caplog: pytest.LogCaptureFixture, state: str | None, cause: str
+) -> None:
+    answer = ElicitResult(action="accept", content=YES)
+    with caplog.at_level(logging.WARNING):
+        assert modern_ask(ModernContext({"approve": answer}, state)) == "declined"
+
+    (line,) = warnings_of(caplog)
+    for part in ("declined", cause, "2026-07-28"):
+        assert part in line, part

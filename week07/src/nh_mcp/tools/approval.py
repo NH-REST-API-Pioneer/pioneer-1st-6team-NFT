@@ -8,7 +8,7 @@
   그때 `ctx.input_responses`와 `ctx.request_state`로 읽는다.
 - 이전 규격: `ctx.elicit()`으로 바로 묻는다.
 
-답을 받지 못한 것(`unsupported`, `no_answer`)은 까닭과 함께 경고 로그 한 줄을 남긴다.
+승인이 아닌 것(`unsupported`, `no_answer`, `declined`)은 까닭과 함께 경고 로그 한 줄을 남긴다.
 """
 
 import logging
@@ -39,7 +39,7 @@ async def ask(
     """
     capabilities = ctx.session.client_capabilities
     if capabilities is None or capabilities.elicitation is None:
-        return _unanswered(ctx, key, "unsupported", "no_elicitation")
+        return _logged(ctx, key, "unsupported", "no_elicitation")
     if ctx.session.protocol_version in MODERN_PROTOCOL_VERSIONS:
         return _ask_in_two_rounds(ctx, key, message, state)
     return await _ask_now(ctx, key, message)
@@ -55,10 +55,11 @@ def _ask_in_two_rounds(
         )
         return mcp_types.InputRequiredResult(input_requests={key: request}, request_state=state)
     if ctx.request_state != state:
-        return "declined"
+        cause = "state_missing" if ctx.request_state is None else "state_changed"
+        return _logged(ctx, key, "declined", cause)
     answer = responses.get(key)
     if not isinstance(answer, mcp_types.ElicitResult):
-        return _unanswered(ctx, key, "no_answer", "missing_answer")
+        return _logged(ctx, key, "no_answer", "missing_answer")
     return _verdict(ctx, key, answer)
 
 
@@ -70,7 +71,7 @@ async def _ask_now(ctx: Context, key: str, message: str) -> Approval:
             message=message, requested_schema=_SCHEMA, related_request_id=ctx.request_id
         )
     except Exception as exc:  # 창을 띄우지 못했다. 문구에 무엇이 들었을지 몰라 이름만 남긴다.
-        return _unanswered(ctx, key, "no_answer", type(exc).__name__)
+        return _logged(ctx, key, "no_answer", type(exc).__name__)
     return _verdict(ctx, key, answer)
 
 
@@ -80,24 +81,28 @@ def _verdict(ctx: Context, key: str, answer: mcp_types.ElicitResult) -> Approval
     cancel과 내용 없는 accept는 사람이 무엇을 골랐는지 모르는 것이라 거절이 아니라 `no_answer`다.
     """
     if answer.action == "decline":
-        return "declined"
+        return _logged(ctx, key, "declined", "decline")
     if answer.action == "cancel":
-        return _unanswered(ctx, key, "no_answer", "cancel")
+        return _logged(ctx, key, "no_answer", "cancel")
     if answer.content is None:
-        return _unanswered(ctx, key, "no_answer", "accept_without_content")
-    return "approved" if answer.content.get("value") is True else "declined"
+        return _logged(ctx, key, "no_answer", "accept_without_content")
+    value = answer.content.get("value")
+    if value is True:
+        return "approved"
+    return _logged(ctx, key, "declined", f"not_true:{type(value).__name__}")
 
 
-def _unanswered(
-    ctx: Context, key: str, outcome: Literal["unsupported", "no_answer"], cause: str
+def _logged(
+    ctx: Context, key: str, outcome: Literal["unsupported", "no_answer", "declined"], cause: str
 ) -> Approval:
-    """답을 받지 못한 결과를 로그 한 줄로 남기고 그대로 돌려준다.
+    """승인이 아닌 결과를 까닭과 함께 로그 한 줄로 남기고 그대로 돌려준다.
 
-    배포본에서 클라이언트가 창 대신 오류를 냈는지 cancel을 보냈는지 가리려는 것이다. 경고로 남겨야
-    운영 로그에 찍힌다(서버가 `nh_mcp` 로거를 따로 설정하지 않는다). 예외는 이름만 남긴다(불변식 7).
+    배포본에서 클라이언트가 창 대신 오류·cancel·거절을 보냈는지 가리려는 것이다. 경고로 남겨야
+    운영 로그에 찍힌다(서버가 `nh_mcp` 로거를 따로 설정하지 않는다). 예외와 값은 형 이름만 남긴다
+    (불변식 7).
     """
     log.warning(
-        "승인 창으로 답을 받지 못했습니다: key=%s outcome=%s protocol=%s cause=%s",
+        "승인 창에서 승인을 받지 못했습니다: key=%s outcome=%s protocol=%s cause=%s",
         key,
         outcome,
         ctx.session.protocol_version,
