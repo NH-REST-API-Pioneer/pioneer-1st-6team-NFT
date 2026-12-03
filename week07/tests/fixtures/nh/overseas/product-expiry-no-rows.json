@@ -1,0 +1,14 @@
+{
+  "path": "/trade/v1/overseas/product-expiry",
+  "request": {
+    "nxt_key": "",
+    "rem_dy": "30",
+    "sym": "GCG27",
+    "fut_opt_div_cd": ""
+  },
+  "status": 200,
+  "body": {
+    "nxt_key": "",
+    "nrec": "0000"
+  }
+}

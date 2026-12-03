@@ -1,0 +1,61 @@
+{
+  "path": "/trade/v1/overseas/chart-daily",
+  "request": {
+    "exch_cd": "FCME",
+    "sym": "ESZ26",
+    "inq_strt_dt": "20240101",
+    "inq_ed_dt": "20261128",
+    "req_qty": "554",
+    "cidx_yn": "0",
+    "nxt_key": "99999999"
+  },
+  "status": 200,
+  "body": {
+    "nxt_key": "20241007000000999999999999999999",
+    "nrec": "0554",
+    "Occurs1": [
+      {
+        "occurs1_ref_dt": "20261127",
+        "occurs1_open_pric": "7240.00",
+        "occurs1_high_pric": "7343.00",
+        "occurs1_low_pric": "7222.75",
+        "occurs1_close_pric": "7310.50",
+        "occurs1_rt": "1.59",
+        "occurs1_diff_rt": "114.75",
+        "occurs1_cum_trd_qty": "1165689"
+      },
+      {
+        "occurs1_ref_dt": "20261126",
+        "occurs1_open_pric": "7190.50",
+        "occurs1_high_pric": "7256.25",
+        "occurs1_low_pric": "7187.00",
+        "occurs1_close_pric": "7195.75",
+        "occurs1_rt": "0.00",
+        "occurs1_diff_rt": "0.00",
+        "occurs1_cum_trd_qty": "197911"
+      },
+      {
+        "occurs1_ref_dt": "20241009",
+        "occurs1_open_pric": "6225.50",
+        "occurs1_high_pric": "6225.50",
+        "occurs1_low_pric": "6225.50",
+        "occurs1_close_pric": "6225.50",
+        "occurs1_rt": "0.90",
+        "occurs1_diff_rt": "55.75",
+        "occurs1_cum_trd_qty": "0"
+      },
+      {
+        "occurs1_ref_dt": "20241008",
+        "occurs1_open_pric": "6169.75",
+        "occurs1_high_pric": "6169.75",
+        "occurs1_low_pric": "6169.75",
+        "occurs1_close_pric": "6169.75",
+        "occurs1_rt": "0.92",
+        "occurs1_diff_rt": "56.50",
+        "occurs1_cum_trd_qty": "0"
+      }
+    ],
+    "sym": "",
+    "exch_cd": "FCME"
+  }
+}

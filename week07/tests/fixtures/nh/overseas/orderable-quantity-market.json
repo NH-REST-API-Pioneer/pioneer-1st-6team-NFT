@@ -1,0 +1,21 @@
+{
+  "path": "/trade/v1/overseas/orderable-quantity",
+  "request": {
+    "sym": "ESZ26",
+    "glb_ord_tp_cd": "1",
+    "ord_pric": "0",
+    "stop_pric": ""
+  },
+  "status": 200,
+  "body": {
+    "buy_cls_psb_qty": "00000000000000.000000000",
+    "new_buy_ord_psb_qty": "00000000000003.000000000",
+    "cur_cd": "USD",
+    "sel_ord_psb_qty": "00000000000003.000000000",
+    "new_sel_ord_psb_qty": "00000000000003.000000000",
+    "buy_ord_psb_qty": "00000000000003.000000000",
+    "prd_cd": "USD",
+    "ord_psb_amt": "00000000000000099572.000",
+    "sel_cls_psb_qty": "00000000000000.000000000"
+  }
+}

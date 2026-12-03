@@ -1,0 +1,16 @@
+{
+  "path": "/trade/v1/overseas/cumulative-pl",
+  "request": {
+    "nxt_key": "",
+    "inq_strt_dt": "20261129",
+    "inq_ed_dt": "20261130",
+    "prd_cd": "",
+    "cvs_cur_cd": "USD",
+    "cur_cd": "USD"
+  },
+  "status": 200,
+  "body": {
+    "nxt_key": "",
+    "nrec": "0000"
+  }
+}

@@ -1,0 +1,76 @@
+{
+  "path": "/trade/v1/overseas/chart-minute",
+  "request": {
+    "exch_cd": "FCME",
+    "sym": "ESZ26",
+    "inq_strt_dt": "20261127",
+    "inq_ed_dt": "20261128",
+    "req_qty": "495",
+    "cidx_yn": "0",
+    "nxt_key": "99999999",
+    "strt_tm": "000000",
+    "ed_tm": "235959",
+    "dcnt": "1"
+  },
+  "status": 200,
+  "body": {
+    "nxt_key": "20261127154500999999999999999999",
+    "nrec": "0495",
+    "Occurs1": [
+      {
+        "occurs1_ref_dt": "20261128",
+        "occurs1_open_pric": "7228.00",
+        "occurs1_high_pric": "7234.50",
+        "occurs1_low_pric": "7225.75",
+        "occurs1_close_pric": "7233.75",
+        "occurs1_rt": "0.08",
+        "occurs1_glb_biz_dt": "20261127",
+        "occurs1_exch_tm": "000000",
+        "occurs1_diff_rt": "6.00",
+        "occurs1_cum_trd_amt": "317795610",
+        "occurs1_cum_trd_qty": "4705"
+      },
+      {
+        "occurs1_ref_dt": "20261127",
+        "occurs1_open_pric": "7230.25",
+        "occurs1_high_pric": "7232.25",
+        "occurs1_low_pric": "7227.00",
+        "occurs1_close_pric": "7227.75",
+        "occurs1_rt": "-0.04",
+        "occurs1_glb_biz_dt": "20261127",
+        "occurs1_exch_tm": "235900",
+        "occurs1_diff_rt": "-2.75",
+        "occurs1_cum_trd_amt": "314394331",
+        "occurs1_cum_trd_qty": "3876"
+      },
+      {
+        "occurs1_ref_dt": "20261127",
+        "occurs1_open_pric": "7324.50",
+        "occurs1_high_pric": "7324.50",
+        "occurs1_low_pric": "7323.25",
+        "occurs1_close_pric": "7324.50",
+        "occurs1_rt": "0.01",
+        "occurs1_glb_biz_dt": "20261127",
+        "occurs1_exch_tm": "154700",
+        "occurs1_diff_rt": "0.50",
+        "occurs1_cum_trd_amt": "640504801",
+        "occurs1_cum_trd_qty": "78"
+      },
+      {
+        "occurs1_ref_dt": "20261127",
+        "occurs1_open_pric": "7323.50",
+        "occurs1_high_pric": "7325.25",
+        "occurs1_low_pric": "7323.50",
+        "occurs1_close_pric": "7324.00",
+        "occurs1_rt": "0.01",
+        "occurs1_glb_biz_dt": "20261127",
+        "occurs1_exch_tm": "154600",
+        "occurs1_diff_rt": "0.75",
+        "occurs1_cum_trd_amt": "639933518",
+        "occurs1_cum_trd_qty": "168"
+      }
+    ],
+    "sym": "",
+    "exch_cd": "FCME"
+  }
+}

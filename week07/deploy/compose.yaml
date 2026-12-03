@@ -1,0 +1,106 @@
+# NH선물 MCP 서버 배포. 서버 포트는 열지 않는다(ports 없음). 밖에서는 Cloudflare Tunnel로만 들어온다.
+#
+# 실행(week07 폴더에서):
+#   docker compose --env-file .env -f deploy/compose.yaml up -d --build
+# Cloudflare 대시보드 > Tunnels > Public Hostname:  mcp.<도메인>  →  Service: HTTP, URL: mcp:8000
+#
+# 전략 코드는 격리 컨테이너에서만 돈다. 처음 한 번(그리고 harness나 numpy·pandas 버전이 바뀔 때)
+# 전략 이미지를 먼저 빌드한 뒤 올린다:
+#   docker compose --env-file .env -f deploy/compose.yaml --profile build build sandbox-image
+#   docker compose --env-file .env -f deploy/compose.yaml up -d --build
+# .env의 DOCKER_GID는 호스트의 docker 그룹 번호다(`stat -c %g /var/run/docker.sock`).
+# docker 소켓은 executor만 마운트한다. executor는 바깥으로 나가지 못하는 sandbox 망에만 있다.
+#
+# 암호화 열쇠(KEY_ENCRYPTION_KEY)는 환경 변수로만 받고, DB가 있는 볼륨에는 두지 않는다.
+services:
+  mcp:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    expose:
+      - "8000"                # 같은 compose 망의 cloudflared만 닿는다
+    environment:
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?.env에 PUBLIC_BASE_URL을 넣어 주세요}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:?.env에 GOOGLE_CLIENT_ID를 넣어 주세요}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:?.env에 GOOGLE_CLIENT_SECRET을 넣어 주세요}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:?.env에 ADMIN_EMAILS를 넣어 주세요}
+      OPEN_SIGNUP: ${OPEN_SIGNUP:-false}
+      ORDERS_ENABLED: ${ORDERS_ENABLED:-false}  # 주문 차단 스위치. 비우면 주문 도구가 없다
+      KEY_ENCRYPTION_KEY: ${KEY_ENCRYPTION_KEY:?.env에 KEY_ENCRYPTION_KEY를 넣어 주세요}
+      SANDBOX_URL: http://executor:8100
+      SANDBOX_TOKEN: ${SANDBOX_TOKEN:?.env에 SANDBOX_TOKEN을 넣어 주세요}
+    networks:
+      - default               # cloudflared가 닿는 망
+      - sandbox               # 실행기가 있는 안쪽 망
+    depends_on:
+      - executor
+    volumes:
+      - mcpdata:/data         # DB와 Google 로그인 상태. `docker compose down -v`를 하면 지워진다.
+      # 백업(python -m nh_mcp.ops.backup)을 쓰는 호스트 폴더. 볼륨 밖이라 `down -v`에도 남는다.
+      # 컨테이너가 read_only여도 이 폴더에는 쓴다. 미리 만들고 이미지의 계정(uid 10001)에 준다:
+      #   sudo install -d -o 10001 -g 10001 -m 700 /srv/nh-mcp-backups
+      # 없으면 docker가 root 폴더를 만들어 백업이 실패하므로, 없을 때는 컨테이너를 띄우지 않는다.
+      - type: bind
+        source: ${BACKUP_DIR:?.env에 BACKUP_DIR을 넣어 주세요}
+        target: /backups
+        bind:
+          create_host_path: false
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+
+  executor:
+    build:
+      context: ..
+      dockerfile: deploy/executor.Dockerfile
+    restart: unless-stopped
+    expose:
+      - "8100"                # sandbox 망의 mcp만 닿는다
+    environment:
+      SANDBOX_TOKEN: ${SANDBOX_TOKEN:?.env에 SANDBOX_TOKEN을 넣어 주세요}
+      SANDBOX_IMAGE: nh-mcp-sandbox:latest
+    networks:
+      - sandbox
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock   # 전략 컨테이너를 띄우려면 필요하다
+    group_add:
+      - "${DOCKER_GID:?.env에 DOCKER_GID를 넣어 주세요}"
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+
+  # 전략을 돌리는 이미지. 서비스로는 뜨지 않고(profile) 위 빌드 명령으로만 만든다.
+  sandbox-image:
+    build:
+      context: ..
+      dockerfile: deploy/sandbox.Dockerfile
+    image: nh-mcp-sandbox:latest
+    profiles:
+      - build
+
+  cloudflared:
+    image: cloudflare/cloudflared:2026.10.7
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${MCP_TUNNEL_TOKEN:?.env에 MCP_TUNNEL_TOKEN을 넣어 주세요}
+    restart: unless-stopped
+    depends_on:
+      - mcp
+
+networks:
+  sandbox:
+    internal: true            # 바깥으로 나가지 못한다
+
+volumes:
+  mcpdata:

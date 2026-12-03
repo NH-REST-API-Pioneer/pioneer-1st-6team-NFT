@@ -1,0 +1,23 @@
+{
+  "path": "/trade/v1/overseas/chart-minute",
+  "request": {
+    "exch_cd": "FCME",
+    "sym": "XXXZ26",
+    "inq_strt_dt": "20261127",
+    "inq_ed_dt": "20261128",
+    "req_qty": "3",
+    "cidx_yn": "0",
+    "nxt_key": "99999999",
+    "strt_tm": "000000",
+    "ed_tm": "235959",
+    "dcnt": "1"
+  },
+  "status": 400,
+  "body": {
+    "errorTime": "2026-11-29 13:32:53",
+    "errorMessage": "해당 종목에 대한 종목정보를 찾을 수 없습니다. [종목: XXXZ26]",
+    "errorStatus": 400,
+    "errorCode": "ETR029",
+    "errorPath": "/trade/v1/overseas/chart-minute"
+  }
+}
