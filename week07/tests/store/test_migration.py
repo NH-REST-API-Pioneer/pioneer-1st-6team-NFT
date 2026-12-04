@@ -606,3 +606,36 @@ def test_m7a_combos_gain_the_run_column_and_old_combos_still_read(tmp_path: Path
     combos.insert(conn, combos.Combo("new-c", user, "domestic", "{}", "{}", at, "run-1"))
     added = combos.get(conn, user, "new-c")
     assert added is not None and added.combo.run_id == "run-1"
+
+
+# M10까지의 backtest_runs. 차트 칸(M11)이 없다.
+CHART_TAIL = ",\n    chart TEXT\n);"
+
+
+def test_m10_backtest_runs_keeps_its_rows_and_gains_the_chart(tmp_path: Path) -> None:
+    """차트 칸만 더한다. 옛 기록은 차트 없이(NULL) 미리보기의 근거로 남는다."""
+    assert CHART_TAIL in db.BACKTEST_RUNS
+    path = tmp_path / "nh.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(db.SCHEMA.replace(CHART_TAIL, "\n);"))
+    conn.execute(
+        "INSERT INTO users (id, google_sub, email, created_at) VALUES (1, 's', 'a@x.com', ?)",
+        (NOW,),
+    )
+    conn.execute(
+        "INSERT INTO backtest_runs (user_id, market, streams, code_hash, model_hash, code, "
+        "params, settings, requested_start, requested_end, bar_count, status, created_at) VALUES "
+        "(1, 'domestic', '{\"A016C000\":[\"day\"]}', 'h', NULL, 'c', '{}', '{}', '2026-11-02', "
+        "'2026-11-30', 5, 'ok', ?)",
+        (NOW,),
+    )
+    conn.commit()
+    assert "chart" not in columns(conn, "backtest_runs")
+    conn.close()
+
+    migrated = db.connect(path)
+
+    assert "chart" in columns(migrated, "backtest_runs")
+    key = backtests.RunKey("domestic", '{"A016C000":["day"]}', "h", "{}", None, None)
+    assert backtests.has_success(migrated, UserId(1), key)
+    assert backtests.chart_for(migrated, UserId(1), 1) is None

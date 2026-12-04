@@ -172,3 +172,25 @@ def test_outputs_not_matching_fed_events_raise() -> None:
         simulate_events(bars(rows), [*fed, None], TERMS, CONTRACTS)
     with pytest.raises(ValueError):
         simulate_events([], [None], TERMS, CONTRACTS)
+
+
+def test_equity_has_one_point_per_market_event_and_explains_the_drawdown() -> None:
+    r = simulate(ROUND_TRIP)
+
+    assert [p.at for p in r.equity] == [START + timedelta(days=i) for i in range(len(ROUND_TRIP))]
+    # 봉1 종가 102에 101.05 롱 1계약: (102 - 101.05) * 250000 - 수수료 1000
+    assert r.equity[1].equity == Decimal("236500")
+    peak, drawdown = Decimal(0), Decimal(0)
+    for point in r.equity:
+        peak = max(peak, point.equity)
+        drawdown = max(drawdown, peak - point.equity)
+    assert drawdown == r.max_drawdown
+    # 끝에 포지션이 없으면 마지막 자본은 확정 손익이다.
+    assert r.equity[-1].equity == r.net_pnl
+
+
+def test_last_equity_is_closed_pnl_plus_the_open_position() -> None:
+    r = simulate(ROUND_TRIP[:3])
+
+    [held] = r.open_positions
+    assert r.equity[-1].equity == r.net_pnl + held.unrealized_pnl + held.realized_pnl - held.fees

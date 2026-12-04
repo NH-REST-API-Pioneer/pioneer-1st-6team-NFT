@@ -127,3 +127,17 @@ def test_record_returns_distinct_ids_and_keeps_the_bar_range() -> None:
         (second,),
     ).fetchone()
     assert row == ("2026-11-01", "2026-11-20", None, 0)
+
+
+def test_chart_is_read_only_for_its_owner_and_a_successful_run() -> None:
+    conn = db.connect(":memory:")
+    user_a, user_b = two_users(conn)
+    charted = backtests.record(conn, replace(run_for(user_a), chart='{"marks":[]}'), NOW)
+    failed = backtests.record(conn, replace(run_for(user_a, status="timeout"), chart="{}"), NOW)
+    before_charts = backtests.record(conn, run_for(user_a), NOW)
+
+    assert backtests.chart_for(conn, user_a, charted) == '{"marks":[]}'
+    assert backtests.chart_for(conn, user_b, charted) is None
+    assert backtests.chart_for(conn, user_a, failed) is None
+    assert backtests.chart_for(conn, user_a, before_charts) is None
+    assert backtests.chart_for(conn, user_a, charted + 100) is None

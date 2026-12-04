@@ -136,8 +136,18 @@ class SymbolSummary:
 
 
 @dataclass(frozen=True)
+class EquityPoint:
+    """시장 이벤트 하나를 지난 뒤의 자본: 확정 손익 + 진행 중 거래의 평가(수수료 뺌). at은 그
+    이벤트가 알려 주는 시각(봉은 시작 시각)이다."""
+
+    at: datetime
+    equity: Decimal
+
+
+@dataclass(frozen=True)
 class EventReport:
-    """net_pnl은 끝난 거래의 합이다. fees에는 남은 포지션의 수수료도 들어 있다."""
+    """net_pnl은 끝난 거래의 합이다. fees에는 남은 포지션의 수수료도 들어 있다. equity는 시장
+    이벤트마다 하나다."""
 
     trades: list[Trade]
     fills: int
@@ -148,6 +158,7 @@ class EventReport:
     open_positions: list[Holding]
     pending: list[PendingOrder]
     symbols: list[SymbolSummary]
+    equity: list[EquityPoint]
     options: OptionReport | None = None
 
 
@@ -376,6 +387,7 @@ class Simulator:
         self._closed_pnl = _ZERO
         self._peak = _ZERO  # 시작 자본 0도 최고점에 든다.
         self._max_drawdown = _ZERO
+        self._equity: list[EquityPoint] = []
         self._no_price: list[PendingOrder] = []
         self._expired_limits = 0
         self._counts = ComboCounts()
@@ -399,6 +411,7 @@ class Simulator:
         equity = self._closed_pnl + sum((b.open_equity() for b in self._books.values()), _ZERO)
         self._peak = max(self._peak, equity)
         self._max_drawdown = max(self._max_drawdown, self._peak - equity)
+        self._equity.append(EquityPoint(_clock(event), equity))
         return fills
 
     def on_output(self, output: Output, decided_at: datetime) -> None:
@@ -452,6 +465,7 @@ class Simulator:
                 )
                 for b in books
             ],
+            equity=list(self._equity),
             options=options,
         )
 

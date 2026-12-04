@@ -31,7 +31,8 @@ class RunKey:
 
 @dataclass(frozen=True)
 class NewRun:
-    """남길 백테스트 한 건. 봉이 없었으면 `first_bar_at`·`last_bar_at`은 None."""
+    """남길 백테스트 한 건. 봉이 없었으면 `first_bar_at`·`last_bar_at`은 None. `chart`는 성공한
+    실행에만 있다(M11)."""
 
     user_id: UserId
     key: RunKey
@@ -43,6 +44,7 @@ class NewRun:
     bar_count: int
     status: str
     result: str | None
+    chart: str | None = None
 
 
 def record(conn: sqlite3.Connection, run: NewRun, now: datetime) -> int:
@@ -52,8 +54,8 @@ def record(conn: sqlite3.Connection, run: NewRun, now: datetime) -> int:
         cursor = conn.execute(
             "INSERT INTO backtest_runs (user_id, market, streams, options, code_hash, model_hash, "
             "code, params, settings, requested_start, requested_end, first_bar_at, last_bar_at, "
-            "bar_count, status, result, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "bar_count, status, result, created_at, chart) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run.user_id,
                 key.market,
@@ -72,6 +74,7 @@ def record(conn: sqlite3.Connection, run: NewRun, now: datetime) -> int:
                 run.status,
                 run.result,
                 stamp(now),
+                run.chart,
             ),
         )
     if cursor.lastrowid is None:
@@ -143,3 +146,14 @@ def delete_stale(conn: sqlite3.Connection, before: datetime) -> int:
             (stamp(before), SUCCESS),
         )
     return cursor.rowcount
+
+
+def chart_for(conn: sqlite3.Connection, user_id: UserId, backtest_id: int) -> str | None:
+    """이 사용자의 성공한 기록 backtest_id의 차트 JSON. 남의 것·없는 것·실패한 것·차트가 없는 옛
+    기록은 모두 None이다."""
+    row = conn.execute(
+        "SELECT chart FROM backtest_runs WHERE id = ? AND user_id = ? AND status = ? "
+        "AND chart IS NOT NULL",
+        (backtest_id, user_id, SUCCESS),
+    ).fetchone()
+    return None if row is None else str(row[0])

@@ -20,6 +20,8 @@ type ErrorCode = Literal[
     "STRATEGY_FAILED",
     # 승인 창을 띄우지 못했거나 답 없이 닫혔다. 하지 않았고 확인 토큰은 소진하지 않았다.
     "APPROVAL_UNAVAILABLE",
+    # 찾는 기록이 없다. 남의 것·없는 것·쓸 수 없는 것을 가르지 않는다(get_backtest_chart, M11).
+    "NOT_FOUND",
 ]
 
 
