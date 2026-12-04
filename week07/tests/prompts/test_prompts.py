@@ -48,6 +48,7 @@ ROUNDS_END_AT_TWO = "라운드는 여기서 끝낸다"
 NO_MAIN_VERDICT = "메인이 어느 쪽이 맞다고 정하지 않는다"
 SAY_WHEN_SOLO = "그렇게 했다고 사용자에게 알린다"
 NO_SECRET_TWEAKS = "사용자 몰래 조건을 바꾸지 않는다"
+SHOW_DEBATE_CARD = "show_debate(card)로 같은 답을 카드로 띄운다"
 DEBATE_MUST_SAY = (
     DEBATERS_DO_NOT_SEE_EACH_OTHER,
     DEBATERS_USE_NO_TOOLS,
@@ -56,6 +57,7 @@ DEBATE_MUST_SAY = (
     NO_MAIN_VERDICT,
     SAY_WHEN_SOLO,
     NO_SECRET_TWEAKS,
+    SHOW_DEBATE_CARD,
 )
 
 FLOW_MUST_SAY = (
@@ -86,8 +88,9 @@ ROLE_MUST_SAY: Mapping[str, tuple[str, ...]] = {
     "risk_coach": (NO_DETOUR, HUMAN_APPROVES_LIMITS),
 }
 
-# 소문자 밑줄 이름(예: get_orders). 뒤에 한국어 조사가 붙어도 잡는다.
-SNAKE = re.compile(r"(?<![A-Za-z0-9_])[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?![A-Za-z0-9_])")
+# 소문자 밑줄 이름(예: get_orders). 뒤에 한국어 조사가 붙어도 잡는다. 점 뒤의 이름은 칸
+# (예: card.backtest_id)이라 빼고 본다. 도구 이름은 점 뒤에 오지 않는다.
+SNAKE = re.compile(r"(?<![A-Za-z0-9_.])[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?![A-Za-z0-9_])")
 URI = re.compile(r"[a-z]+://[A-Za-z0-9/_-]+")
 
 

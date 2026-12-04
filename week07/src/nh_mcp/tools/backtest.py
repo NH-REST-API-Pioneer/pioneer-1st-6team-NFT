@@ -58,8 +58,6 @@ from nh_mcp.tools.contract import CONTRACT_URI, contract_text
 from nh_mcp.tools.order import MAX_SYMBOL_LENGTH
 from nh_mcp.tools.report import REPORT_URI, register_report_app
 
-# 차트가 없을 때. 남의 것·없는 것·실패한 실행·M11 전 기록을 가르지 않는다(불변식 8).
-NO_CHART = "그 백테스트의 차트가 없습니다. backtest_strategy 응답의 data.backtest_id를 쓰세요."
 EXAMPLE_URI = "strategy://examples/mean-reversion"
 PAIR_EXAMPLE_URI = "strategy://examples/pair-spread"
 SCALE_IN_EXAMPLE_URI = "strategy://examples/scale-in-limit"
@@ -289,8 +287,8 @@ def register_backtest_tools(
     models_url: str,
 ) -> None:
     contract = contract_text(models_url)
-    # 결과 화면(MCP Apps). 백테스트 도구는 주문 스위치와 상관없이 붙으므로 화면도 여기서 붙인다.
-    register_report_app(mcp)
+    # 결과 화면(MCP Apps)과 화면이 쓰는 도구. 백테스트 도구처럼 주문 스위치와 상관없이 붙는다.
+    register_report_app(mcp, ctx, backtests)
 
     @mcp.resource(CONTRACT_URI, name="strategy-contract", mime_type="text/markdown")
     def strategy_contract() -> str:
@@ -511,18 +509,3 @@ def register_backtest_tools(
         description=inspect.cleandoc(described),
         app=AppConfig(resource_uri=REPORT_URI),
     )(backtest_strategy)
-
-    @mcp.tool(annotations={"readOnlyHint": True}, app=AppConfig(visibility=["app"]))
-    async def get_backtest_chart(backtest_id: int) -> envelope.Response:
-        """결과 화면이 그리는 백테스트 차트. 화면 전용이다.
-
-        backtest_id는 backtest_strategy 응답의 data.backtest_id. 내 성공한 실행만 있고, 남의 것·
-        없는 것·실패한 실행은 error.code가 NOT_FOUND다. data: currency, span([첫, 마지막] 시각),
-        totals(backtest_strategy와 같음), equity({"t": [...], "v": [...]}, 자본),
-        prices(종목코드 → {"t", "v"}), marks([{t, symbol, side, price, kind: "entry"|"exit"}]).
-        금액·가격은 문자열이다.
-        """
-        chart = backtests.chart(ctx.user_id(), backtest_id)
-        if chart is None:
-            return envelope.error("NOT_FOUND", NO_CHART, ctx.meta())
-        return envelope.ok(chart, ctx.meta())

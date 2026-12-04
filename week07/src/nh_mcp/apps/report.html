@@ -5,17 +5,54 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>백테스트 결과</title>
 <style>
-  :root { color-scheme: light dark; }
-  body { margin: 0; padding: 12px 16px; background: Canvas; color: CanvasText; font: 14px/1.5 system-ui, sans-serif; }
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff; --fg: #1f2328; --muted: #6e7781; --grid: #d8dee4;
+    --line: #1f2328; --equity: #8250df; --buy: #cf222e; --sell: #0969da;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #1c1c1c; --fg: #e6edf3; --muted: #9198a1; --grid: #3d444d;
+      --line: #e6edf3; --equity: #b083f0; --buy: #ff7b72; --sell: #58a6ff;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #1c1c1c; --fg: #e6edf3; --muted: #9198a1; --grid: #3d444d;
+    --line: #e6edf3; --equity: #b083f0; --buy: #ff7b72; --sell: #58a6ff;
+  }
+  body { margin: 0; padding: 12px 16px; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, sans-serif; }
   h1 { margin: 0 0 8px; font-size: 15px; }
   table { border-collapse: collapse; }
   th, td { padding: 4px 12px 4px 0; text-align: left; }
   td { font-variant-numeric: tabular-nums; text-align: right; }
-  .error { color: #c62828; }
+  .error { color: var(--buy); }
+  .muted { color: var(--muted); font-size: 12px; }
+  #chart svg { display: block; width: 100%; overflow: visible; }
+  #readout { min-height: 1.5em; margin: 8px 0 4px; font-size: 12px; font-variant-numeric: tabular-nums; }
+  svg text { fill: var(--muted); font-size: 11px; }
+  svg .title { fill: var(--fg); font-weight: 600; }
+  .grid { stroke: var(--grid); stroke-width: 1; }
+  .zero { stroke: var(--grid); stroke-dasharray: 3 3; }
+  .price { fill: none; stroke: var(--line); stroke-width: 1.5; }
+  .equity { fill: none; stroke: var(--equity); stroke-width: 1.5; }
+  .buy { fill: var(--buy); stroke: var(--buy); }
+  .sell { fill: var(--sell); stroke: var(--sell); }
+  .exit { fill: var(--bg); stroke-width: 1.5; }
+  .cursor { stroke: var(--muted); stroke-width: 1; }
+  #idea { margin: 0 0 8px; padding-left: 10px; border-left: 3px solid var(--grid); }
+  .sides { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 8px; }
+  .side h2 { margin: 0 0 4px; font-size: 13px; }
+  .side h3 { margin: 8px 0 4px; font-size: 12px; color: var(--muted); }
+  .side ol { margin: 0; padding-left: 18px; }
+  .side li { margin-bottom: 6px; }
+  .pro h2 { color: var(--buy); }
+  .con h2 { color: var(--sell); }
+  .evidence { display: block; color: var(--muted); font-size: 12px; }
+  @media (max-width: 480px) { .sides { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
-<h1>백테스트 결과</h1>
+<h1 id="heading">백테스트 결과</h1>
 <p id="status">결과를 기다리는 중입니다.</p>
 <table id="totals" hidden>
   <tbody>
@@ -25,12 +62,38 @@
     <tr><th>최대 낙폭</th><td id="max_drawdown"></td></tr>
   </tbody>
 </table>
+<section id="chart" hidden>
+  <p id="readout" class="muted"></p>
+  <div id="panels"></div>
+  <p id="legend" class="muted">▲ 매수 ▼ 매도 · 채운 표시는 진입, 빈 표시는 청산(평균 단가) · 보라선은 자산(확정 손익 + 평가)</p>
+</section>
+<p id="chart_note" class="muted" hidden></p>
+<section id="card" hidden>
+  <p id="idea"></p>
+  <p id="source" class="muted"></p>
+  <div id="spark"></div>
+  <div class="sides">
+    <div class="side pro"><h2>찬성</h2><ol id="pro"></ol><h3>2라운드 반박</h3><ol id="pro_rebuttal"></ol></div>
+    <div class="side con"><h2>반대</h2><ol id="con"></ol><h3>2라운드 반박</h3><ol id="con_rebuttal"></ol></div>
+  </div>
+  <h3 class="muted">검증: 자료와 다르거나 자료에 없는 숫자</h3>
+  <ul id="mismatches"></ul>
+  <p id="mode" class="muted"></p>
+  <p class="muted">어느 쪽이 맞는지는 정하지 않았습니다. 진행할지는 사용자가 정합니다. 투자 권유가 아닙니다.</p>
+</section>
 <script type="module">
 /* EXT_APPS_SDK */
 </script>
 <script type="module">
+// 주소가 아니라 SVG 요소의 이름표다. 이 화면은 밖으로 아무것도 부르지 않는다.
+const SVG = "http://www.w3.org/2000/svg";
 const status = document.getElementById("status");
 const won = new Intl.NumberFormat("ko-KR");
+// 가격 패널은 표시가 있는 종목부터 이만큼만 그린다(옵션 실행은 종목이 20개를 넘을 수 있다).
+const MAX_PRICE_PANELS = 3;
+const PRICE_HEIGHT = 140;
+const EQUITY_HEIGHT = 110;
+const PAD = { left: 8, right: 72, top: 22, bottom: 6 };
 
 // 금액은 서버가 문자열로 준다. 보여 줄 때만 숫자 모양으로 바꾼다.
 function amount(text) {
@@ -41,32 +104,290 @@ function percent(text) {
   return text == null ? "-" : `${(Number(text) * 100).toFixed(1)}%`;
 }
 
+// "2026-11-05T09:31:00+09:00" → "11-05 09:31", 일봉(0시)은 "11-05". 서버 시각이 KST다.
+function when(stamp) {
+  const day = stamp.slice(5, 10);
+  const clock = stamp.slice(11, 16);
+  return clock === "00:00" ? day : `${day} ${clock}`;
+}
+
 function envelope(result) {
   if (result.structuredContent) return result.structuredContent;
   const [first] = result.content ?? [];
   return first?.type === "text" ? JSON.parse(first.text) : null;
 }
 
-function show(result) {
+function node(name, attrs, parent) {
+  const made = document.createElementNS(SVG, name);
+  for (const [key, value] of Object.entries(attrs)) made.setAttribute(key, String(value));
+  parent?.appendChild(made);
+  return made;
+}
+
+function label(parent, x, y, text, attrs = {}) {
+  node("text", { x, y, ...attrs }, parent).textContent = text;
+}
+
+// 열 단위 {t, v}를 그릴 점으로. 시각은 밀리초, 값은 숫자.
+function series(line) {
+  return line.t.map((t, i) => ({ at: Date.parse(t), stamp: t, value: Number(line.v[i]) }));
+}
+
+function nearest(points, at) {
+  let low = 0;
+  let high = points.length - 1;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (points[mid].at < at) low = mid + 1;
+    else high = mid;
+  }
+  if (low > 0 && at - points[low - 1].at < points[low].at - at) low -= 1;
+  return points[low];
+}
+
+function panel(spec, scaleX, width) {
+  const { height, title, points, extra = [], css, money } = spec;
+  const svg = node("svg", { viewBox: `0 0 ${width} ${height}`, height });
+  const values = [...points.map((p) => p.value), ...extra];
+  let low = Math.min(...values);
+  let high = Math.max(...values);
+  if (money) { low = Math.min(low, 0); high = Math.max(high, 0); }
+  if (low === high) { low -= 1; high += 1; }
+  // 표시 삼각형이 위아래 선에 걸리지 않게 범위를 조금 넓힌다. 눈금 글자는 실제 최고·최저다.
+  const room = (high - low) * 0.08;
+  const shownHigh = high;
+  const shownLow = low;
+  low -= room;
+  high += room;
+  const top = PAD.top;
+  const bottom = height - PAD.bottom;
+  const y = (v) => bottom - ((v - low) / (high - low)) * (bottom - top);
+  const right = width - PAD.right;
+  node("line", { x1: PAD.left, x2: right, y1: top, y2: top, class: "grid" }, svg);
+  node("line", { x1: PAD.left, x2: right, y1: bottom, y2: bottom, class: "grid" }, svg);
+  const shown = money ? amount : (v) => won.format(v);
+  label(svg, right + 4, y(shownHigh) + 4, shown(shownHigh));
+  label(svg, right + 4, y(shownLow) + 4, shown(shownLow));
+  label(svg, PAD.left, 12, title, { class: "title" });
+  if (money && low < 0 && high > 0) {
+    node("line", { x1: PAD.left, x2: right, y1: y(0), y2: y(0), class: "zero" }, svg);
+  }
+  const d = points.map((p, i) => `${i ? "L" : "M"}${scaleX(p.at).toFixed(1)} ${y(p.value).toFixed(1)}`);
+  node("path", { d: d.join(""), class: css }, svg);
+  const cursor = node("line", { y1: top, y2: bottom, class: "cursor", visibility: "hidden" }, svg);
+  return { svg, y, cursor, spec };
+}
+
+function drawMarks(drawn, marks, scaleX) {
+  for (const mark of marks) {
+    const x = scaleX(Date.parse(mark.t));
+    const y = drawn.y(Number(mark.price));
+    const up = mark.side === "buy";
+    const tip = up ? y + 3 : y - 3;
+    const base = up ? tip + 8 : tip - 8;
+    const shape = `${x},${tip} ${x - 5},${base} ${x + 5},${base}`;
+    const css = `${mark.side}${mark.kind === "exit" ? " exit" : ""}`;
+    const made = node("polygon", { points: shape, class: css }, drawn.svg);
+    const side = up ? "매수" : "매도";
+    const kind = mark.kind === "exit" ? "청산" : "진입";
+    node("title", {}, made).textContent = `${when(mark.t)} ${side} ${kind} ${mark.price}`;
+  }
+}
+
+// 가로축은 거래 시간이다. 자산 점(시장 이벤트를 고르게 줄인 것)의 시각을 차례로 같은 간격에 놓고
+// 그 사이는 보간한다. 밤·주말처럼 이벤트가 없는 시간은 접힌다.
+function tradingAxis(times, left, right) {
+  const last = Math.max(times.length - 1, 1);
+  const toX = (at) => {
+    let i = 0;
+    let j = times.length - 1;
+    if (at <= times[0]) return left;
+    if (at >= times[j]) return left + (j / last) * (right - left);
+    while (j - i > 1) {
+      const mid = (i + j) >> 1;
+      if (times[mid] <= at) i = mid;
+      else j = mid;
+    }
+    const step = times[j] === times[i] ? 0 : (at - times[i]) / (times[j] - times[i]);
+    return left + ((i + step) / last) * (right - left);
+  };
+  const toTime = (x) => times[Math.round(Math.min(Math.max((x - left) / (right - left), 0), 1) * last)];
+  return { toX, toTime };
+}
+
+function drawChart(chart) {
+  const section = document.getElementById("chart");
+  const host = document.getElementById("panels");
+  section.hidden = false;
+  host.replaceChildren();
+  const width = Math.max(host.clientWidth, 320);
+  const equity = series(chart.equity);
+  if (equity.length === 0) return;
+  const axisTimes = [...new Set(equity.map((p) => p.at))];
+  const { toX: scaleX, toTime } = tradingAxis(axisTimes, PAD.left, width - PAD.right);
+  const marked = new Set(chart.marks.map((m) => m.symbol));
+  const symbols = Object.keys(chart.prices).sort((a, b) => marked.has(b) - marked.has(a));
+  const panels = [];
+  for (const symbol of symbols.slice(0, MAX_PRICE_PANELS)) {
+    const marks = chart.marks.filter((m) => m.symbol === symbol);
+    const drawn = panel({
+      height: PRICE_HEIGHT, title: symbol, points: series(chart.prices[symbol]),
+      extra: marks.map((m) => Number(m.price)), css: "price", money: false,
+    }, scaleX, width);
+    drawMarks(drawn, marks, scaleX);
+    panels.push(drawn);
+  }
+  panels.push(panel({ height: EQUITY_HEIGHT, title: "자산", points: equity, css: "equity", money: true }, scaleX, width));
+  const axis = node("svg", { viewBox: `0 0 ${width} 16`, height: 16 });
+  label(axis, PAD.left, 12, when(chart.span[0]));
+  label(axis, width - PAD.right, 12, when(chart.span[1]), { "text-anchor": "end" });
+  for (const drawn of panels) host.appendChild(drawn.svg);
+  host.appendChild(axis);
+  const hidden = symbols.length - Math.min(symbols.length, MAX_PRICE_PANELS);
+  const note = document.getElementById("chart_note");
+  note.hidden = hidden === 0;
+  note.textContent = `가격선은 ${MAX_PRICE_PANELS}종목만 그렸습니다. 나머지 ${hidden}종목은 생략.`;
+  const readout = document.getElementById("readout");
+  readout.textContent = "그래프 위에 마우스를 올리면 그 시각의 값이 나옵니다.";
+  for (const drawn of panels) {
+    drawn.svg.addEventListener("pointermove", (event) => {
+      const box = drawn.svg.getBoundingClientRect();
+      const x = ((event.clientX - box.left) / box.width) * width;
+      const at = toTime(x);
+      const parts = [];
+      for (const other of panels) {
+        const point = nearest(other.spec.points, at);
+        const shown = other.spec.money ? amount(String(point.value)) : won.format(point.value);
+        parts.push(`${other.spec.title} ${shown}`);
+        const px = scaleX(point.at);
+        other.cursor.setAttribute("x1", px);
+        other.cursor.setAttribute("x2", px);
+        other.cursor.setAttribute("visibility", "visible");
+      }
+      readout.textContent = `${when(nearest(equity, at).stamp)} · ${parts.join(" · ")}`;
+    });
+  }
+}
+
+let lastChart = null;
+let draw = drawChart;
+
+async function fetchChart(backtestId) {
+  const note = document.getElementById("chart_note");
+  try {
+    const answer = envelope(await app.callServerTool({ name: "get_backtest_chart", arguments: { backtest_id: backtestId } }));
+    if (!answer?.ok) throw new Error(answer?.error?.message ?? "응답을 읽지 못했습니다.");
+    return answer.data;
+  } catch (failure) {
+    note.hidden = false;
+    note.textContent = `차트를 불러오지 못했습니다: ${failure.message}`;
+    return null;
+  }
+}
+
+function fillTotals(totals) {
+  document.getElementById("net_pnl").textContent = amount(totals.net_pnl);
+  document.getElementById("trades").textContent = String(totals.trades);
+  document.getElementById("win_rate").textContent = percent(totals.win_rate);
+  document.getElementById("max_drawdown").textContent = amount(totals.max_drawdown);
+  document.getElementById("totals").hidden = false;
+}
+
+function drawSpark(chart) {
+  const host = document.getElementById("spark");
+  host.replaceChildren();
+  const width = Math.max(host.clientWidth, 320);
+  const equity = series(chart.equity);
+  if (equity.length === 0) return;
+  const { toX } = tradingAxis([...new Set(equity.map((p) => p.at))], PAD.left, width - PAD.right);
+  host.appendChild(panel({ height: 80, title: "자산", points: equity, css: "equity", money: true }, toX, width).svg);
+}
+
+function fill(listId, points) {
+  const list = document.getElementById(listId);
+  list.replaceChildren();
+  for (const point of points ?? []) {
+    const item = document.createElement("li");
+    item.append(point.claim);
+    const evidence = document.createElement("span");
+    evidence.className = "evidence";
+    evidence.textContent = point.evidence ? `근거: ${point.evidence}` : "근거 숫자 없음";
+    item.appendChild(evidence);
+    list.appendChild(item);
+  }
+  if (list.childElementCount === 0) {
+    const item = document.createElement("li");
+    item.className = "muted";
+    item.textContent = "없음";
+    list.appendChild(item);
+  }
+}
+
+async function showCard(card) {
+  document.getElementById("heading").textContent = "찬반 토론";
+  document.getElementById("idea").textContent = card.idea;
+  for (const field of ["pro", "con", "pro_rebuttal", "con_rebuttal"]) fill(field, card[field]);
+  const mismatches = document.getElementById("mismatches");
+  mismatches.replaceChildren();
+  for (const text of card.mismatches?.length ? card.mismatches : ["검증 담당이 짚은 숫자가 없습니다."]) {
+    const item = document.createElement("li");
+    item.textContent = text;
+    mismatches.appendChild(item);
+  }
+  document.getElementById("mode").textContent = card.mode === "main_only"
+    ? "서브에이전트 없이 메인이 찬성과 반대를 차례로 썼습니다. 2라운드 반박과 검증은 하지 않았습니다."
+    : "찬성과 반대는 서로의 답을 보지 못한 서브에이전트가 썼습니다.";
+  const source = document.getElementById("source");
+  source.textContent = card.backtest_id == null
+    ? "백테스트 없음. 과거 검증을 하지 않은 아이디어입니다."
+    : "아래 숫자는 서버가 저장한 백테스트 결과에서 꺼냈습니다(AI가 옮겨 적은 값이 아님).";
+  status.hidden = true;
+  document.getElementById("card").hidden = false;
+  if (card.backtest_id == null) return;
+  const chart = await fetchChart(card.backtest_id);
+  if (!chart) return;
+  fillTotals(chart.totals);
+  document.getElementById("spark").before(document.getElementById("totals"));
+  lastChart = chart;
+  draw = drawSpark;
+  drawSpark(chart);
+}
+
+async function show(result) {
   const answer = envelope(result);
   if (!answer?.ok) {
     status.className = "error";
     status.textContent = answer?.error?.message ?? "결과를 읽지 못했습니다.";
     return;
   }
-  const totals = answer.data.totals;
-  document.getElementById("net_pnl").textContent = amount(totals.net_pnl);
-  document.getElementById("trades").textContent = String(totals.trades);
-  document.getElementById("win_rate").textContent = percent(totals.win_rate);
-  document.getElementById("max_drawdown").textContent = amount(totals.max_drawdown);
+  if (answer.data.card) {
+    await showCard(answer.data.card);
+    return;
+  }
+  fillTotals(answer.data.totals);
   status.hidden = true;
-  document.getElementById("totals").hidden = false;
+  if (answer.data.backtest_id == null) return;
+  const chart = await fetchChart(answer.data.backtest_id);
+  if (!chart) return;
+  lastChart = chart;
+  drawChart(chart);
+}
+
+function theme(context) {
+  if (context?.theme) document.documentElement.dataset.theme = context.theme;
 }
 
 const app = new globalThis.ExtApps.App({ name: "nh-mcp-report", version: "1" });
 // 결과를 놓치지 않게 연결 전에 건다.
 app.ontoolresult = show;
+app.onhostcontextchanged = theme;
+let resizing = 0;
+window.addEventListener("resize", () => {
+  clearTimeout(resizing);
+  resizing = setTimeout(() => lastChart && draw(lastChart), 150);
+});
 await app.connect();
+theme(app.getHostContext());
 </script>
 </body>
 </html>
