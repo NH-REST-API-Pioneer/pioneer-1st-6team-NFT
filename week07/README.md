@@ -90,6 +90,8 @@ AI는 전략을 짜기 전에 리소스 `strategy://contract`에서 전략 코�
 
 Claude Code에서는 `/mcp__nh-mcp__<대본>` 명령으로 부릅니다. `strategy_to_order`는 명령 뒤에 적은 말 전체를 아이디어로 씁니다.
 
+대본 글은 리소스 `prompt://<대본>`으로도 있습니다. 프롬프트를 고르는 창이 없는 클라이언트(claude.ai 등)에서는 "debate 대본대로 해 줘"처럼 말하면 AI가 그 리소스를 읽고 따릅니다.
+
 ```
 /mcp__nh-mcp__analyst
 /mcp__nh-mcp__trader overseas

@@ -14,6 +14,7 @@ from conftest import Serve
 from fakes import ADMIN, T0, World, auto_run_on, options_on
 from fastmcp import Client
 from mcp.shared.exceptions import MCPError
+from mcp.types import TextResourceContents
 from mcp_types import PromptMessage, TextContent
 
 from nh_mcp.prompts.roles import ROLES
@@ -265,3 +266,36 @@ def test_user_not_on_the_allow_list_gets_no_prompts(serve: Serve) -> None:
             return names
 
     assert asyncio.run(scenario()) == []
+
+
+async def read_scripts(serve: Serve, token: str) -> dict[str, str | None]:
+    """대본마다 리소스 prompt://<이름>의 글. 읽지 못하면 None."""
+    texts: dict[str, str | None] = {}
+    async with serve(World().mcp) as url, Client(url, auth=token) as client:
+        for name in [*(role.name for role in ROLES), FLOW]:
+            try:
+                [content] = await client.read_resource(f"prompt://{name}")
+            except MCPError:
+                texts[name] = None
+                continue
+            assert isinstance(content, TextResourceContents)
+            texts[name] = content.text
+    return texts
+
+
+def test_every_script_is_also_a_resource_the_ai_can_read(serve: Serve, seen: Seen) -> None:
+    """프롬프트는 사람이 골라야 한다. AI가 "debate 대본대로"를 따르려면 같은 글을 읽어야 한다."""
+    texts = asyncio.run(read_scripts(serve, "admin-token"))
+
+    assert texts[FLOW] == seen.flow
+    for role in ROLES:
+        text = texts[role.name]
+        assert text is not None and role.body in text, role.name
+        assert missing(text, ROLE_MUST_SAY[role.name]) == [], role.name
+        assert MARKET_FROM_SYMBOL in text, role.name
+
+
+def test_user_not_on_the_allow_list_reads_no_script(serve: Serve) -> None:
+    texts = asyncio.run(read_scripts(serve, "outsider-token"))
+
+    assert set(texts.values()) == {None}
