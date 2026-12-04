@@ -88,14 +88,14 @@ AI는 전략을 짜기 전에 리소스 `strategy://contract`에서 전략 코�
 | `risk_coach` | 리스크 코치 | 통과, 차단, 경고의 사유를 사용자 말로 설명합니다 | `market` |
 | `strategy_to_order` | 전략에서 주문까지 | 위 넷을 차례로 잇습니다. 말로 들은 전략을 분석, 백테스트, 미리보기를 거쳐 사용자가 승인한 모의 주문까지 가져갑니다 | 없음 |
 
-Claude Code에서는 `/mcp__nh-mcp__<대본>` 명령으로 부릅니다. `strategy_to_order`는 명령 뒤에 적은 말 전체를 아이디어로 씁니다.
+Claude Code에서는 서버를 등록하면 대본이 명령으로 생깁니다. 아래 "연결하기"처럼 `nh`라는 이름으로 등록했다면 메뉴에 `/nh:<대본>`으로 보이고, `/mcp__nh__<대본>`으로 쳐도 됩니다. `strategy_to_order`는 명령 뒤에 적은 말 전체를 아이디어로 씁니다.
 
 대본 글은 리소스 `prompt://<대본>`으로도 있습니다. 프롬프트를 고르는 창이 없는 클라이언트(claude.ai 등)에서는 "debate 대본대로 해 줘"처럼 말하면 AI가 그 리소스를 읽고 따릅니다.
 
 ```
-/mcp__nh-mcp__analyst
-/mcp__nh-mcp__trader overseas
-/mcp__nh-mcp__strategy_to_order 코스피200 선물이 20일 평균보다 2% 떨어지면 1계약 산다
+/mcp__nh__analyst
+/mcp__nh__trader overseas
+/mcp__nh__strategy_to_order 코스피200 선물이 20일 평균보다 2% 떨어지면 1계약 산다
 ```
 
 claude.ai에서는 입력창의 **+** 메뉴에서 nh-mcp 커넥터의 대본을 고릅니다. `strategy_to_order`는 인자 칸이 없으니 고른 뒤 아이디어를 메시지로 적어 보냅니다.
@@ -321,10 +321,10 @@ Claude Code에서는 서버를 추가한 뒤 인증합니다.
 1. 터미널에서 서버를 추가합니다.
 
 	```
-	claude mcp add --transport http nh-mcp https://mcp.silverstn.com/mcp
+	claude mcp add --transport http nh https://mcp.silverstn.com/mcp
 	```
 
-2. Claude Code 안에서 `/mcp`를 열고 `nh-mcp`를 고릅니다.
+2. Claude Code 안에서 `/mcp`를 열고 `nh`를 고릅니다. 등록 이름(`nh`)이 대본 명령의 앞부분이 됩니다.
 3. 브라우저에 뜬 Google 로그인을 마칩니다.
 
 claude.ai에서는 사용자 지정 커넥터로 추가합니다.
