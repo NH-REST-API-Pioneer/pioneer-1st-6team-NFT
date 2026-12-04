@@ -12,7 +12,8 @@ MODES = ("subagents", "main_only")
 MAX_IDEA = 300
 MAX_CLAIM = 400
 MAX_EVIDENCE = 200
-MAX_MISMATCH = 200
+# 검증 문장은 여러 숫자를 대조해 길어진다(200자에서 claude.ai 토론이 한 번 막혔다, 2026-12-04).
+MAX_MISMATCH = 1000
 # 칸 → 넣을 수 있는 근거 수. 1라운드는 셋, 2라운드 반박은 둘까지(debate 대본 6·7번).
 MAX_POINTS = {"pro": 3, "con": 3, "pro_rebuttal": 2, "con_rebuttal": 2}
 MAX_MISMATCHES = 10

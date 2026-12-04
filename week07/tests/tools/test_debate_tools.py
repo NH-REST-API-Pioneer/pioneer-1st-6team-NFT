@@ -12,7 +12,14 @@ from fastmcp import Client
 
 from nh_mcp.store import backtests, users
 from nh_mcp.store.backtests import NewRun, RunKey
-from nh_mcp.tools.debate import MAX_CLAIM, MAX_IDEA, MAX_MISMATCHES
+from nh_mcp.tools.debate import (
+    MAX_CLAIM,
+    MAX_EVIDENCE,
+    MAX_IDEA,
+    MAX_MISMATCH,
+    MAX_MISMATCHES,
+    MAX_POINTS,
+)
 from nh_mcp.tools.report import REPORT_URI
 
 POINT = {"claim": "거래 6번 가운데 2번만 이겼다", "evidence": "totals.trades 6, win_rate 0.3333"}
@@ -120,3 +127,24 @@ def test_card_outside_the_limits_is_invalid(serve: Serve, change: dict[str, Any]
 
     assert answer["ok"] is False and answer["error"]["code"] == "INVALID_INPUT", answer
     assert answer["error"]["message"].startswith("card.")
+
+
+def test_description_names_every_limit_the_check_enforces(serve: Serve) -> None:
+    """설명에 없는 한도에 걸리면 AI는 고칠 길을 모른다(검증 문장 길이가 빠져 한 번 막혔다)."""
+
+    async def described() -> str:
+        async with serve(World().mcp) as url, Client(url, auth="admin-token") as client:
+            [tool] = [t for t in await client.list_tools() if t.name == "show_debate"]
+            return tool.description or ""
+
+    flat = " ".join(asyncio.run(described()).split())
+
+    expected = [
+        f"idea는 사용자 말 그대로 {MAX_IDEA}자까지",
+        f"pro·con은 1라운드 답({MAX_POINTS['pro']}개까지)",
+        f"2라운드 답({MAX_POINTS['pro_rebuttal']}개까지)",
+        f"claim {MAX_CLAIM}자",
+        f"{MAX_EVIDENCE}자까지, mismatches",
+        f"({MAX_MISMATCHES}개까지, 하나에 {MAX_MISMATCH}자까지)",
+    ]
+    assert [e for e in expected if e not in flat] == []

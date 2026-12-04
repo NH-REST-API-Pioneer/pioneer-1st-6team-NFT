@@ -23,6 +23,7 @@ from nh_mcp.tools.debate import (
     MAX_CLAIM,
     MAX_EVIDENCE,
     MAX_IDEA,
+    MAX_MISMATCH,
     MAX_MISMATCHES,
     DebateCard,
     card_problem,
@@ -80,9 +81,10 @@ def register_report_app(mcp: FastMCP, ctx: ToolContext, backtests: BacktestServi
         card의 글은 답을 고치지 않고 옮긴다. idea는 사용자 말 그대로 {max_idea}자까지, pro·con은
         1라운드 답(3개까지), pro_rebuttal·con_rebuttal은 2라운드 답(2개까지), 근거마다 claim
         {max_claim}자·evidence(자료의 어느 숫자에 기대는지) {max_evidence}자까지, mismatches는 검증
-        담당이 짚은 숫자({max_mismatches}개까지). 메인의 판정은 넣지 않는다. 카드 위의 숫자는
-        넣지 않는다. backtest_id(backtest_strategy 결과의 data.backtest_id, 백테스트가 없으면
-        null)가 있으면 화면이 서버가 저장한 결과에서 꺼낸다. 저장하지 않고 주문하지 않는다.
+        담당이 짚은 숫자({max_mismatches}개까지, 하나에 {max_mismatch}자까지). 메인의 판정은
+        넣지 않는다. 카드 위의 숫자는 넣지 않는다. backtest_id(backtest_strategy 결과의
+        data.backtest_id, 백테스트가 없으면 null)가 있으면 화면이 서버가 저장한 결과에서 꺼낸다.
+        저장하지 않고 주문하지 않는다.
         막히면 INVALID_INPUT(길이·개수·mode), NOT_FOUND(내 성공한 백테스트가 아닌 backtest_id).
         """
         problem = card_problem(card)
@@ -99,6 +101,7 @@ def register_report_app(mcp: FastMCP, ctx: ToolContext, backtests: BacktestServi
         .replace("{max_claim}", str(MAX_CLAIM))
         .replace("{max_evidence}", str(MAX_EVIDENCE))
         .replace("{max_mismatches}", str(MAX_MISMATCHES))
+        .replace("{max_mismatch}", str(MAX_MISMATCH))
     )
     mcp.tool(
         annotations={"readOnlyHint": True},
