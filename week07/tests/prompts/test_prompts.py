@@ -8,13 +8,13 @@ import asyncio
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 from conftest import Serve
 from fakes import ADMIN, T0, World, auto_run_on, options_on
 from fastmcp import Client
 from mcp.shared.exceptions import MCPError
-from mcp.types import TextResourceContents
 from mcp_types import PromptMessage, TextContent
 
 from nh_mcp.prompts.roles import ROLES
@@ -268,34 +268,37 @@ def test_user_not_on_the_allow_list_gets_no_prompts(serve: Serve) -> None:
     assert asyncio.run(scenario()) == []
 
 
-async def read_scripts(serve: Serve, token: str) -> dict[str, str | None]:
-    """대본마다 리소스 prompt://<이름>의 글. 읽지 못하면 None."""
-    texts: dict[str, str | None] = {}
+async def get_scripts(serve: Serve, token: str) -> dict[str, dict[str, Any]]:
+    """대본마다 도구 get_script의 응답. 도구를 부르지 못하면 {}."""
+    answers: dict[str, dict[str, Any]] = {}
     async with serve(World().mcp) as url, Client(url, auth=token) as client:
-        for name in [*(role.name for role in ROLES), FLOW]:
+        for name in [*(role.name for role in ROLES), FLOW, "judge"]:
             try:
-                [content] = await client.read_resource(f"prompt://{name}")
-            except MCPError:
-                texts[name] = None
+                called = await client.call_tool("get_script", {"name": name})
+            except Exception:
+                answers[name] = {}
                 continue
-            assert isinstance(content, TextResourceContents)
-            texts[name] = content.text
-    return texts
+            assert called.structured_content is not None
+            answers[name] = called.structured_content
+    return answers
 
 
-def test_every_script_is_also_a_resource_the_ai_can_read(serve: Serve, seen: Seen) -> None:
-    """프롬프트는 사람이 골라야 한다. AI가 "debate 대본대로"를 따르려면 같은 글을 읽어야 한다."""
-    texts = asyncio.run(read_scripts(serve, "admin-token"))
+def test_every_script_comes_from_a_tool_the_ai_can_call(serve: Serve, seen: Seen) -> None:
+    """프롬프트는 사람이 골라야 하고, 리소스는 못 읽는 클라이언트가 있다(Desktop Code 탭)."""
+    answers = asyncio.run(get_scripts(serve, "admin-token"))
 
-    assert texts[FLOW] == seen.flow
+    assert answers[FLOW]["data"] == {"name": FLOW, "script": seen.flow}
     for role in ROLES:
-        text = texts[role.name]
-        assert text is not None and role.body in text, role.name
+        text = answers[role.name]["data"]["script"]
+        assert role.body in text, role.name
         assert missing(text, ROLE_MUST_SAY[role.name]) == [], role.name
         assert MARKET_FROM_SYMBOL in text, role.name
+    unknown = answers["judge"]
+    assert unknown["ok"] is False and unknown["error"]["code"] == "INVALID_INPUT"
+    assert all(name in unknown["error"]["message"] for name in seen.prompts)
 
 
-def test_user_not_on_the_allow_list_reads_no_script(serve: Serve) -> None:
-    texts = asyncio.run(read_scripts(serve, "outsider-token"))
+def test_user_not_on_the_allow_list_gets_no_script(serve: Serve) -> None:
+    answers = asyncio.run(get_scripts(serve, "outsider-token"))
 
-    assert set(texts.values()) == {None}
+    assert [a for a in answers.values() if a.get("ok")] == []

@@ -22,19 +22,18 @@ def test_the_server_instructions_carry_the_disclaimer(serve: Serve) -> None:
     assert DISCLAIMER in instructions
 
 
-def test_the_server_instructions_point_to_every_script_resource(serve: Serve) -> None:
-    """프롬프트는 사람이 골라야 하므로, 대본 이름을 들은 AI가 읽을 주소를 안내에 적는다."""
+def test_the_server_instructions_name_the_script_tool_and_every_script(serve: Serve) -> None:
+    """프롬프트는 사람이 골라야 하므로, 대본 이름을 들은 AI가 부를 도구와 이름을 안내에 적는다."""
 
-    async def scenario() -> tuple[str | None, set[str]]:
+    async def scenario() -> tuple[str | None, set[str], set[str]]:
         async with serve(World().mcp) as url, Client(url, auth="admin-token") as client:
-            listed = {str(r.uri) for r in await client.list_resources()}
+            tools = {t.name for t in await client.list_tools()}
             prompts = {p.name for p in await client.list_prompts()}
-            return client.instructions, {u for u in listed if u.startswith("prompt://")} | {
-                f"prompt://{p}" for p in prompts
-            }
+            return client.instructions, tools, prompts
 
-    instructions, scripts = asyncio.run(scenario())
+    instructions, tools, prompts = asyncio.run(scenario())
 
     assert instructions is not None
-    assert len(scripts) == 5
-    assert [s for s in sorted(scripts) if s not in instructions] == []
+    assert "get_script" in tools and "get_script(name)" in instructions
+    assert len(prompts) == 5
+    assert [p for p in sorted(prompts) if p not in instructions] == []

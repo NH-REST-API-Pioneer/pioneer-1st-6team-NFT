@@ -44,7 +44,7 @@ from nh_mcp.nh.clients import ClientPool
 from nh_mcp.ops.health import add_health
 from nh_mcp.ops.rate_limit import LIMITS, RateLimiter
 from nh_mcp.ops.server_lock import server_lock
-from nh_mcp.prompts import register_prompts, scripts_note
+from nh_mcp.prompts import register_prompts, script_texts
 from nh_mcp.realtime.recorder import Recorder, pool_login
 from nh_mcp.realtime.session import Connect, Link, open_socket
 from nh_mcp.runner.run import Deps
@@ -77,6 +77,7 @@ from nh_mcp.tools.market import register_market_tools
 from nh_mcp.tools.options import register_option_tools
 from nh_mcp.tools.order import register_order_tools
 from nh_mcp.tools.recording import register_recording_tools
+from nh_mcp.tools.scripts import register_script_tool, script_note
 from nh_mcp.tools.strategy import register_strategy_tools
 
 PORT = 8000
@@ -96,13 +97,14 @@ def build_server(
     clock: Clock = utc_now,
     lifespan: LifespanCallable[None] | None = None,
 ) -> FastMCP:
+    scripts = script_texts()
     mcp = FastMCP(
         "nh-futures-mcp",
         instructions=(
             "NH선물 Open API 모의 서버로 시세·계좌 조회, 주문, 백테스트, 전략 자동 실행을 하는 "
             "도구입니다. 사용자가 등록 화면에 모의 계좌 키를 등록해야 씁니다. 주문·묶음·전략은 "
             "미리보기로 점검하고 사용자가 승인한 뒤 확인 토큰으로만 냅니다. "
-            f"{scripts_note()} {DISCLAIMER}"
+            f"{script_note(scripts)} {DISCLAIMER}"
         ),
         auth=auth,
         middleware=[AuthMiddleware(auth=gate)],
@@ -121,6 +123,7 @@ def build_server(
     # 대본(MCP 프롬프트)은 글이라 조립 재료가 없다. attach가 붙이는 도구를 이 순서로 쓰라고 말할
     # 뿐이고 서버 검사는 그대로다.
     register_prompts(mcp)
+    register_script_tool(mcp, scripts, lambda: envelope.meta(ENV, clock()))
     return mcp
 
 

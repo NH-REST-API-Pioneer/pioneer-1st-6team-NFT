@@ -4,9 +4,11 @@
 본문은 roles.py의 ROLES에만 있다. 프롬프트 목록은 기능 묶음으로 거르지 않는다(묶음 도구가 없을
 때 할 말은 본문에 있다).
 
-같은 글을 리소스 prompt://<이름>으로도 준다. 프롬프트는 사람이 클라이언트에서 골라야 하고 AI가
-부를 길이 없다(claude.ai에서 "debate 대본대로 해 줘"라고 하면 AI가 대본을 찾지 못했다, 2026-12-04).
-리소스는 AI가 읽는다. 리소스에는 인자가 없어 역할 대본의 시장 줄은 흐름과 같은 말로 바꾼다.
+같은 글을 script_texts()로도 내고 서버 조립이 도구 get_script로 준다. 프롬프트는 사람이
+클라이언트에서 골라야 하고 AI가 부를 길이 없다(claude.ai에서 "debate 대본대로 해 줘"라고 하면 AI가
+대본을 찾지 못했다, 2026-12-04). 리소스로 주었더니 Claude Desktop의 Code 탭에는 리소스를 읽는 도구가
+없어 막혔다(같은 날). 도구는 모든 클라이언트에서 AI가 부른다. 인자가 없어 역할 대본의 시장 줄은
+흐름과 같은 말로 바꾼다.
 
 흐름은 인자를 받지 않는다. Claude Code는 명령 뒤 글을 띄어쓰기로 잘라 인자마다 한 낱말만 넣지만,
 그 글 전체를 대본과 같은 메시지로 AI에게 보낸다(2.1.306 실측). 그래서 아이디어는 사용자의 말에서,
@@ -38,18 +40,11 @@ def _role_text(role: Role, market: Market) -> str:
     return f"{_market_line(market)}\n\n{_section(role)}"
 
 
-PROMPT_URI = "prompt://{name}"
 FLOW = "strategy_to_order"
 _MARKET_FROM_SYMBOL = (
     "시장은 사용자가 고른 종목의 시장이다. search_symbol 결과의 market을 market 인자를 받는 "
     '도구에 넣는다. 사용자가 해외를 말하지 않으면 국내(market="domestic")에서 찾는다.'
 )
-
-
-def scripts_note() -> str:
-    """서버 안내(instructions)에 넣는 말. 사용자가 대본 이름을 말하면 AI가 이 주소를 읽는다."""
-    names = ", ".join(PROMPT_URI.format(name=n) for n in [*(r.name for r in ROLES), FLOW])
-    return f"사용자가 대본 이름(예: debate)을 말하면 리소스 {names} 가운데 그 글을 읽고 따릅니다."
 
 
 def _flow_text() -> str:
@@ -78,11 +73,10 @@ def _role_prompt(role: Role) -> Callable[[Market], str]:
     return prompt
 
 
-def _role_resource(role: Role) -> Callable[[], str]:
-    def resource() -> str:
-        return f"{_MARKET_FROM_SYMBOL}\n\n{_section(role)}"
-
-    return resource
+def script_texts() -> dict[str, str]:
+    """대본 이름 → 글. 프롬프트와 같은 본문이고, 역할 대본의 시장 줄만 흐름과 같은 말이다."""
+    roles = {role.name: f"{_MARKET_FROM_SYMBOL}\n\n{_section(role)}" for role in ROLES}
+    return {**roles, FLOW: _flow_text()}
 
 
 def register_prompts(mcp: FastMCP) -> None:
@@ -90,19 +84,6 @@ def register_prompts(mcp: FastMCP) -> None:
         # 본문 첫 줄이 그 역할이 하는 일이다.
         summary = role.body.split("\n", 1)[0]
         mcp.prompt(_role_prompt(role), name=role.name, title=role.title, description=summary)
-        mcp.resource(
-            PROMPT_URI.format(name=role.name),
-            name=f"prompt-{role.name}",
-            description=f"{role.title} 대본(프롬프트 {role.name}와 같은 글). {summary}",
-            mime_type="text/markdown",
-        )(_role_resource(role))
-
-    mcp.resource(
-        PROMPT_URI.format(name=FLOW),
-        name=f"prompt-{FLOW}",
-        description="전략에서 주문까지 대본(프롬프트 strategy_to_order와 같은 글).",
-        mime_type="text/markdown",
-    )(_flow_text)
 
     @mcp.prompt(name=FLOW, title="전략에서 주문까지")
     def strategy_to_order() -> str:
