@@ -57,6 +57,7 @@ from nh_mcp.models.store import ModelStore
 from nh_mcp.realtime.feed import Recorded, recorded_events
 from nh_mcp.sandbox.client import SandboxBusy, SandboxClient, SandboxDown
 from nh_mcp.sandbox.wire import stream_of
+from nh_mcp.services import charts
 from nh_mcp.services.options import OptionService
 from nh_mcp.services.queries import KeyMissing, QueryService
 from nh_mcp.services.recording import MAX_LISTED_GAPS, OPEN_GAP
@@ -303,6 +304,7 @@ class BacktestOutcome:
     report: EventReport
     code_hash: str
     feed: Feed
+    backtest_id: int
 
 
 def code_hash(code: str) -> str:
@@ -757,6 +759,43 @@ def report_data(report: EventReport) -> dict[str, JsonValue]:
     return data
 
 
+def _line(points: Iterable[charts.Point]) -> dict[str, JsonValue]:
+    """점들을 열 단위로: {"t": [시각...], "v": [값...]}. 행 단위보다 작다."""
+    t: list[JsonValue] = []
+    v: list[JsonValue] = []
+    for at, value in points:
+        t.append(_stamp(at))
+        v.append(_amount(value))
+    return {"t": t, "v": v}
+
+
+def chart_data(report: EventReport, events: Iterable[MarketEvent]) -> dict[str, JsonValue]:
+    """결과 화면의 차트(M11). 성공한 실행에만 저장하고 get_backtest_chart가 그대로 돌려준다.
+
+    자산은 시장 이벤트마다의 자본을, 가격은 종목마다의 종가·체결가를 줄인 것이다
+    (`services/charts.py`). 금액·가격은 문자열이다. 백테스트는 국내만이라 통화는 원이다.
+    """
+    equity = [(p.at, p.equity) for p in report.equity]
+    marks: list[JsonValue] = [
+        {
+            "t": _stamp(m.at),
+            "symbol": m.symbol,
+            "side": m.side,
+            "price": _amount(m.price),
+            "kind": m.kind,
+        }
+        for m in charts.marks(report.trades, report.open_positions)
+    ]
+    return {
+        "currency": "KRW",
+        "span": [_stamp(equity[0][0]), _stamp(equity[-1][0])] if equity else [],
+        "totals": report_data(report)["totals"],
+        "equity": _line(charts.extremes(equity)),
+        "prices": {s: _line(line) for s, line in charts.prices(list(events)).items()},
+        "marks": marks,
+    }
+
+
 def _gaps(gaps: tuple[ticks.Gap, ...]) -> dict[str, JsonValue]:
     """빈 구간 수와 가장 최근 것들. 끝나지 않은 구간의 end는 get_strategy_data와 같은 말이다."""
     recent: list[JsonValue] = [
@@ -929,7 +968,7 @@ class BacktestService:
         self._sandbox = sandbox
         self._running: dict[UserId, int] = {}
         # 호출이 취소돼도 도는 실행. 끝날 때까지 참조를 붙들어 가비지 수집을 막는다.
-        self._tasks: set[asyncio.Task[EventReport]] = set()
+        self._tasks: set[asyncio.Task[tuple[EventReport, int]]] = set()
 
     def running(self, user_id: UserId) -> int:
         """이 사용자가 지금 돌리고 있는 백테스트 수."""
@@ -976,8 +1015,16 @@ class BacktestService:
                 self._release(user_id)
         self._tasks.add(task)
         task.add_done_callback(self._settle)
-        report = await asyncio.shield(task)
-        return BacktestOutcome(report=report, code_hash=key.code_hash, feed=feed)
+        report, backtest_id = await asyncio.shield(task)
+        return BacktestOutcome(report, key.code_hash, feed, backtest_id)
+
+    def chart(self, user_id: UserId, backtest_id: int) -> dict[str, JsonValue] | None:
+        """이 사용자의 성공한 실행 backtest_id의 차트. 남의 것·없는 것·실패한 실행은 None이다."""
+        stored = backtests.chart_for(self._conn, user_id, backtest_id)
+        if stored is None:
+            return None
+        chart: dict[str, JsonValue] = json.loads(stored)
+        return {"backtest_id": backtest_id, **chart}
 
     async def _declared(self, user_id: UserId, request: BacktestRequest) -> Declared:
         """흐름의 선물과 옵션 종목 묶음에서 고른 옵션. "옵션" 기능은 NH를 부르기 전에 본다."""
@@ -1059,13 +1106,14 @@ class BacktestService:
         else:
             self._running.pop(user_id, None)
 
-    def _settle(self, task: asyncio.Task[EventReport]) -> None:
+    def _settle(self, task: asyncio.Task[tuple[EventReport, int]]) -> None:
         """끝난 실행을 놓아준다. 아무도 기다리지 않던 실행의 예외도 여기서 거둔다."""
         self._tasks.discard(task)
         if not task.cancelled():
             task.exception()
 
-    async def _execute(self, run: _Run, job: SandboxJob) -> EventReport:
+    async def _execute(self, run: _Run, job: SandboxJob) -> tuple[EventReport, int]:
+        """돌리고 남긴다. 성공하면 (결과, 남긴 기록의 id)."""
         try:
             try:
                 result = await self._sandbox.run(job)
@@ -1080,19 +1128,20 @@ class BacktestService:
             except ValueError:
                 # 출력 줄 수가 넣은 이벤트와 맞지 않는다. 실행기의 답을 못 믿으니 기록하지 않는다.
                 raise RunnerUnavailable() from None
-            self._save(run, backtests.SUCCESS, _canonical(report_data(report)))
-            return report
+            chart = _canonical(chart_data(report, job.events))
+            backtest_id = self._save(run, backtests.SUCCESS, _canonical(report_data(report)), chart)
+            return report, backtest_id
         finally:
             self._release(run.user_id)
 
-    def _save(self, run: _Run, status: str, result: str | None) -> None:
+    def _save(self, run: _Run, status: str, result: str | None, chart: str | None = None) -> int:
         request = run.request
         settings: dict[str, JsonValue] = {
             "max_position": request.max_position,
             "fee_per_fill": str(request.fee_per_fill),
         }
         span = run.feed.span()
-        backtests.record(
+        return backtests.record(
             self._conn,
             NewRun(
                 user_id=run.user_id,
@@ -1105,6 +1154,7 @@ class BacktestService:
                 bar_count=len(run.feed.events),
                 status=status,
                 result=result,
+                chart=chart,
             ),
             self._clock(),
         )

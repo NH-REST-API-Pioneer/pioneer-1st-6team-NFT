@@ -26,7 +26,7 @@ from nh_mcp.markets.domestic_products import PRODUCT_DETAIL
 from nh_mcp.nh.client import Credentials
 from nh_mcp.ops.rate_limit import BACKTEST_BUCKET, LIMITS
 from nh_mcp.services.backtest import MAX_CODE_BYTES, MAX_PARAMS_BYTES, MIXED, NO_MODEL
-from nh_mcp.store import ticks, users
+from nh_mcp.store import backtests, ticks, users
 from nh_mcp.store.ticks import Block, Sub
 from nh_mcp.strategies.examples import (
     MEAN_REVERSION,
@@ -235,6 +235,7 @@ TARGETS = {
 # - 자본(이벤트마다, 순서 K02 M02 K03 M03 K04 M04 K05 M05): 0, 0, 223000, 222000, 1472000,
 #   1377000, 1600000, 1540000 → 최대 낙폭 1472000 - 1377000 = 95,000.00
 EXPECTED: dict[str, Any] = {
+    "backtest_id": 1,
     "code_hash": hashlib.sha256(CODE.encode("utf-8")).hexdigest(),
     "model_hash": None,
     "period": {"start": "2026-11-02", "end": "2026-11-30"},
@@ -834,3 +835,97 @@ def test_an_option_backtest_needs_the_options_switch(serve: Serve) -> None:
     assert KEYS_URL in result["error"]["message"]
     assert built.nh.requests == []
     assert built.world.sandbox.jobs == []
+
+
+async def _backtest_then_chart(
+    serve: Serve, world: World, arguments: dict[str, Any], chart_calls: list[tuple[str, int]]
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """admin으로 백테스트 한 번, 그다음 (로그인 토큰, backtest_id)마다 get_backtest_chart."""
+    async with serve(world.mcp) as url:
+        async with Client(url, auth="admin-token") as client:
+            ran = (await client.call_tool("backtest_strategy", arguments)).structured_content
+        charts: list[dict[str, Any]] = []
+        for token, backtest_id in chart_calls:
+            async with Client(url, auth=token) as client:
+                called = await client.call_tool("get_backtest_chart", {"backtest_id": backtest_id})
+                assert called.structured_content is not None
+                charts.append(called.structured_content)
+    assert ran is not None
+    return ran, charts
+
+
+def two_symbol_lab() -> Lab:
+    built = Lab()
+    built.nh.reply_for(CHART_DAILY, SYMBOL, day_rows(KOSPI_BARS))
+    built.nh.reply_for(CHART_DAILY, MINI, day_rows(MINI_BARS))
+    built.world.sandbox.reply(by_bar(TARGETS))
+    return built
+
+
+TWO_SYMBOL_ARGS = args(
+    data=data(streams={MINI: ["day"], SYMBOL: ["day"]}),
+    settings={"max_position": 2, "fee_per_fill": "1000"},
+)
+
+
+def test_chart_is_the_hand_computed_run_and_the_stored_one(serve: Serve) -> None:
+    built = two_symbol_lab()
+
+    ran, [chart] = asyncio.run(
+        _backtest_then_chart(serve, built.world, TWO_SYMBOL_ARGS, [("admin-token", 1)])
+    )
+
+    assert ran["data"]["backtest_id"] == 1
+    assert chart["ok"] is True, chart
+    body = chart["data"]
+    assert body["backtest_id"] == 1
+    assert body["currency"] == "KRW"
+    assert body["span"] == [day(2), day(5)]
+    assert body["totals"] == ran["data"]["totals"]
+    # 자본은 이벤트마다(K02 M02 K03 M03 K04 M04 K05 M05), EXPECTED 위 손 계산과 같다.
+    assert [day(d) for d in (2, 2, 3, 3, 4, 4, 5, 5)] == body["equity"]["t"]
+    assert [Decimal(v) for v in body["equity"]["v"]] == [
+        Decimal(v) for v in (0, 0, 223000, 222000, 1472000, 1377000, 1600000, 1540000)
+    ]
+    assert body["prices"] == {
+        SYMBOL: {"t": [day(d) for d in (2, 3, 4, 5)], "v": [c for *_, c in KOSPI_BARS]},
+        MINI: {"t": [day(d) for d in (2, 3, 4, 5)], "v": [c for *_, c in MINI_BARS]},
+    }
+    # KOSPI 2계약 11-03 782.05 매수 → 11-05 785.45 매도, MINI 11-03 781.50 매도가 남음.
+    assert body["marks"] == [
+        {"t": day(3), "symbol": SYMBOL, "side": "buy", "price": "782.05", "kind": "entry"},
+        {"t": day(3), "symbol": MINI, "side": "sell", "price": "781.50", "kind": "entry"},
+        {"t": day(5), "symbol": SYMBOL, "side": "sell", "price": "785.45", "kind": "exit"},
+    ]
+    stored = backtests.chart_for(built.world.conn, UserId(1), 1)
+    assert stored is not None
+    assert {"backtest_id": 1, **json.loads(stored)} == body
+
+
+def test_chart_is_not_found_for_another_user_or_an_unknown_id(serve: Serve) -> None:
+    built = two_symbol_lab()
+
+    _, answers = asyncio.run(
+        _backtest_then_chart(
+            serve,
+            built.world,
+            TWO_SYMBOL_ARGS,
+            [("second-admin-token", 1), ("admin-token", 2), ("admin-token", 0)],
+        )
+    )
+
+    assert [(a["ok"], a["error"]["code"]) for a in answers] == [(False, "NOT_FOUND")] * 3
+    assert len({a["error"]["message"] for a in answers}) == 1
+
+
+def test_chart_tool_is_for_the_screen_only(serve: Serve) -> None:
+    world = lab()
+
+    async def listed() -> list[Any]:
+        async with serve(world.mcp) as url, Client(url, auth="admin-token") as client:
+            return await client.list_tools()
+
+    [tool] = [t for t in asyncio.run(listed()) if t.name == "get_backtest_chart"]
+    assert tool.meta is not None
+    assert tool.meta["ui"] == {"visibility": ["app"]}
+    assert tool.annotations is not None and tool.annotations.read_only_hint is True

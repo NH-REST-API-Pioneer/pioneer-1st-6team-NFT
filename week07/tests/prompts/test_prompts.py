@@ -8,6 +8,7 @@ import asyncio
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 from conftest import Serve
@@ -48,6 +49,7 @@ ROUNDS_END_AT_TWO = "라운드는 여기서 끝낸다"
 NO_MAIN_VERDICT = "메인이 어느 쪽이 맞다고 정하지 않는다"
 SAY_WHEN_SOLO = "그렇게 했다고 사용자에게 알린다"
 NO_SECRET_TWEAKS = "사용자 몰래 조건을 바꾸지 않는다"
+SHOW_DEBATE_CARD = "show_debate(card)로 같은 답을 카드로 띄운다"
 DEBATE_MUST_SAY = (
     DEBATERS_DO_NOT_SEE_EACH_OTHER,
     DEBATERS_USE_NO_TOOLS,
@@ -56,6 +58,7 @@ DEBATE_MUST_SAY = (
     NO_MAIN_VERDICT,
     SAY_WHEN_SOLO,
     NO_SECRET_TWEAKS,
+    SHOW_DEBATE_CARD,
 )
 
 FLOW_MUST_SAY = (
@@ -86,8 +89,9 @@ ROLE_MUST_SAY: Mapping[str, tuple[str, ...]] = {
     "risk_coach": (NO_DETOUR, HUMAN_APPROVES_LIMITS),
 }
 
-# 소문자 밑줄 이름(예: get_orders). 뒤에 한국어 조사가 붙어도 잡는다.
-SNAKE = re.compile(r"(?<![A-Za-z0-9_])[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?![A-Za-z0-9_])")
+# 소문자 밑줄 이름(예: get_orders). 뒤에 한국어 조사가 붙어도 잡는다. 점 뒤의 이름은 칸
+# (예: card.backtest_id)이라 빼고 본다. 도구 이름은 점 뒤에 오지 않는다.
+SNAKE = re.compile(r"(?<![A-Za-z0-9_.])[a-z][a-z0-9]*(?:_[a-z0-9]+)+(?![A-Za-z0-9_])")
 URI = re.compile(r"[a-z]+://[A-Za-z0-9/_-]+")
 
 
@@ -262,3 +266,39 @@ def test_user_not_on_the_allow_list_gets_no_prompts(serve: Serve) -> None:
             return names
 
     assert asyncio.run(scenario()) == []
+
+
+async def get_scripts(serve: Serve, token: str) -> dict[str, dict[str, Any]]:
+    """대본마다 도구 get_script의 응답. 도구를 부르지 못하면 {}."""
+    answers: dict[str, dict[str, Any]] = {}
+    async with serve(World().mcp) as url, Client(url, auth=token) as client:
+        for name in [*(role.name for role in ROLES), FLOW, "judge"]:
+            try:
+                called = await client.call_tool("get_script", {"name": name})
+            except Exception:
+                answers[name] = {}
+                continue
+            assert called.structured_content is not None
+            answers[name] = called.structured_content
+    return answers
+
+
+def test_every_script_comes_from_a_tool_the_ai_can_call(serve: Serve, seen: Seen) -> None:
+    """프롬프트는 사람이 골라야 하고, 리소스는 못 읽는 클라이언트가 있다(Desktop Code 탭)."""
+    answers = asyncio.run(get_scripts(serve, "admin-token"))
+
+    assert answers[FLOW]["data"] == {"name": FLOW, "script": seen.flow}
+    for role in ROLES:
+        text = answers[role.name]["data"]["script"]
+        assert role.body in text, role.name
+        assert missing(text, ROLE_MUST_SAY[role.name]) == [], role.name
+        assert MARKET_FROM_SYMBOL in text, role.name
+    unknown = answers["judge"]
+    assert unknown["ok"] is False and unknown["error"]["code"] == "INVALID_INPUT"
+    assert all(name in unknown["error"]["message"] for name in seen.prompts)
+
+
+def test_user_not_on_the_allow_list_gets_no_script(serve: Serve) -> None:
+    answers = asyncio.run(get_scripts(serve, "outsider-token"))
+
+    assert [a for a in answers.values() if a.get("ok")] == []

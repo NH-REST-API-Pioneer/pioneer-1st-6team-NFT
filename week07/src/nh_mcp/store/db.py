@@ -105,7 +105,8 @@ CREATE TABLE IF NOT EXISTS backtest_runs (
     bar_count INTEGER NOT NULL,
     status TEXT NOT NULL,
     result TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    chart TEXT
 );
 CREATE INDEX IF NOT EXISTS backtest_runs_lookup
     ON backtest_runs (user_id, market, streams, code_hash, status);
@@ -274,6 +275,8 @@ _NEW_SHAPE = {"confirm_tokens": "'combo'", "backtest_runs": "streams"}
 #   (읽으면 범위 없음·옵션 종목 없음). 일시정지·멈춘 행과 그 기록은 그대로 남는다.
 # - combos(M7b): 자동 묶음을 낸 실행 칸이 없다. 옛 행은 모두 사람이 place_combo로 낸 묶음이라 NULL이
 #   맞다.
+# - backtest_runs(M11): 차트 칸이 없다. 옛 행은 차트 없이 남고(get_backtest_chart는 NOT_FOUND),
+#   preview_strategy의 근거로는 그대로 쓰인다.
 _NEW_COLUMNS = (
     ("orders", "run_id", "TEXT"),
     ("orders", "combo_id", "TEXT"),
@@ -285,6 +288,7 @@ _NEW_COLUMNS = (
     ("strategy_runs", "options", "TEXT"),
     ("strategy_runs", "option_symbols", "TEXT"),
     ("combos", "run_id", "TEXT"),
+    ("backtest_runs", "chart", "TEXT"),
 )
 
 
