@@ -120,7 +120,7 @@ def build_server(
         """
         return envelope.ok({"pong": True}, envelope.meta(ENV, clock()))
 
-    # 대본(MCP 프롬프트)은 글이라 조립 재료가 없다. attach가 붙이는 도구를 이 순서로 쓰라고 말할
+    # 에이전트(MCP 프롬프트)는 글이라 조립 재료가 없다. attach가 붙이는 도구를 이 순서로 쓰라고 말할
     # 뿐이고 서버 검사는 그대로다.
     register_prompts(mcp)
     register_script_tool(mcp, scripts, lambda: envelope.meta(ENV, clock()))

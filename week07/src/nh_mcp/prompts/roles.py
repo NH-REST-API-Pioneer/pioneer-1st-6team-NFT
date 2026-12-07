@@ -1,8 +1,8 @@
-"""역할 넷의 대본 본문. 본문은 여기 ROLES에만 있고, 흐름 strategy_to_order가 차례로 잇는다.
+"""역할 넷의 에이전트 지시문. 본문은 여기 ROLES에만 있고, 흐름 strategy_to_order가 차례로 잇는다.
 
 본문 첫 줄은 그 역할이 하는 일이고 프롬프트 설명으로도 쓴다. 본문에 적은 도구는 모두 `tools`에
 넣는다(tests/prompts가 둘이 같은지, 서버에 등록된 도구인지 본다).
-대본은 편의 기능이다. 대본이 무엇을 말해도 주문 검사는 서버가 한다.
+에이전트는 편의 기능이다. 에이전트가 무엇을 말해도 주문 검사는 서버가 한다.
 """
 
 from dataclasses import dataclass
@@ -13,7 +13,7 @@ class Role:
     name: str  # MCP 프롬프트 이름, 예: "risk_coach"
     title: str  # 사람에게 보이는 이름, 예: "리스크 코치"
     tools: tuple[str, ...]  # 이 역할이 부르거나 결과를 읽는 도구 이름
-    body: str  # 대본 본문(한국어)
+    body: str  # 에이전트 지시문(한국어)
 
 
 # 묶음 도구가 도구 목록에 없을 때 할 말. 묶음 스위치는 등록 화면에만 있다.
@@ -190,7 +190,7 @@ RISK_COACH = Role(
     body="""\
 통과, 차단, 경고의 사유를 사용자 말로 설명한다. 한도를 바꾸려면 사람이 승인해야 한다고 안내한다.
 
-주문을 막는 것은 서버다. 이 대본은 왜 막혔는지 설명하고 사용자에게 묻는 일만 한다.
+주문을 막는 것은 서버다. 이 에이전트는 왜 막혔는지 설명하고 사용자에게 묻는 일만 한다.
 
 1. 미리보기(preview_order, preview_strategy, preview_combo)나 실행 도구의 응답에서
    error.code, error.rule, error.message를 읽는다. 코드 이름만 말하지 말고 무슨 뜻인지

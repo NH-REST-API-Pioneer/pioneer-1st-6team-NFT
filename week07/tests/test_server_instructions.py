@@ -23,7 +23,8 @@ def test_the_server_instructions_carry_the_disclaimer(serve: Serve) -> None:
 
 
 def test_the_server_instructions_name_the_script_tool_and_every_script(serve: Serve) -> None:
-    """프롬프트는 사람이 골라야 하므로, 대본 이름을 들은 AI가 부를 도구와 이름을 안내에 적는다."""
+    """프롬프트는 사람이 골라야 하므로, 에이전트 이름을 들은 AI가 부를 도구와 이름을 안내에
+    적는다."""
 
     async def scenario() -> tuple[str | None, set[str], set[str]]:
         async with serve(World().mcp) as url, Client(url, auth="admin-token") as client:

@@ -1,7 +1,8 @@
-"""대본(MCP 프롬프트): 목록은 역할 넷과 흐름 하나, 흐름은 인자 없이 역할 본문 넷을 차례로 담고,
-대본에 나온 도구·리소스는 모두 서버에 있고, 지킬 문장이 있고, 역할의 market은 두 값만 받는다.
+"""에이전트(MCP 프롬프트): 목록은 역할 넷과 흐름 하나, 흐름은 인자 없이 역할 본문 넷을 차례로 담고,
+에이전트에 나온 도구·리소스는 모두 서버에 있고, 지킬 문장이 있고, 역할의 market은 두 값만 받는다.
 
-대본이 고르는 도구가 다 보이도록 주문 스위치를 켠 서버에서 "자동 실행"과 "옵션"을 켠 사용자로 본다.
+에이전트가 고르는 도구가 다 보이도록 주문 스위치를 켠 서버에서 "자동 실행"과 "옵션"을 켠
+사용자로 본다.
 """
 
 import asyncio
@@ -24,11 +25,11 @@ FLOW = "strategy_to_order"
 IDEA = "코스피200 선물이 20일 평균보다 2% 넘게 떨어지면 1계약 사고 평균에 오면 판다"
 
 # 흐름 머리말이 담는 문장: 아이디어는 사용자의 말에서, 시장은 고른 종목에서 읽는다.
-IDEA_FROM_MESSAGE = "사용자의 아이디어는 사용자가 이 대본과 함께 보낸 말 전체다"
+IDEA_FROM_MESSAGE = "사용자의 아이디어는 사용자가 이 에이전트를 부르며 보낸 말 전체다"
 ASK_FOR_IDEA = "아이디어가 없으면 무엇을 언제 사고팔고 싶은지 먼저 묻는다"
 MARKET_FROM_SYMBOL = "search_symbol 결과의 market을 market 인자를 받는 도구에 넣는다"
 
-# 대본이 반드시 담는 문장. 흐름에는 모두, 역할을 따로 부를 때는 그 역할에 닿는 것이 있어야 한다.
+# 에이전트가 반드시 담는 문장. 흐름에는 모두, 역할을 따로 부를 때는 그 역할에 닿는 것이 있어야 한다.
 SHOW_AS_IS = "미리보기 결과를 그대로 보여 준다"
 APPROVE_FIRST = (
     "사용자가 승인한 뒤에만 실행 도구(place_order, start_strategy, place_combo)를 부른다"
@@ -163,7 +164,7 @@ def test_lists_the_four_roles_and_the_flow(seen: Seen) -> None:
 
 
 def claude_code_arguments(declared: Sequence[str], typed: str) -> dict[str, str]:
-    """Claude Code 2.1.306이 `/mcp__<서버>__<대본> <글>`에서 서버로 보내는 인자(실측).
+    """Claude Code 2.1.306이 `/mcp__<서버>__<에이전트> <글>`에서 서버로 보내는 인자(실측).
 
     글이 없으면 없음, 있으면 띄어쓰기로 잘라 선언된 인자에 차례로 넣고 남는 낱말은 버린다.
     따옴표로 묶어도 그대로 잘린다.
@@ -269,7 +270,7 @@ def test_user_not_on_the_allow_list_gets_no_prompts(serve: Serve) -> None:
 
 
 async def get_scripts(serve: Serve, token: str) -> dict[str, dict[str, Any]]:
-    """대본마다 도구 get_script의 응답. 도구를 부르지 못하면 {}."""
+    """에이전트마다 도구 get_script의 응답. 도구를 부르지 못하면 {}."""
     answers: dict[str, dict[str, Any]] = {}
     async with serve(World().mcp) as url, Client(url, auth=token) as client:
         for name in [*(role.name for role in ROLES), FLOW, "judge"]:

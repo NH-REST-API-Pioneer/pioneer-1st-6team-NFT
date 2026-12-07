@@ -2,7 +2,7 @@
 
     uv run --env-file .env python -m nh_mcp.ops.metrics --since 2026-11-01 [--until 2026-12-01]
 
-사용자를 가로질러 읽는다(불변식 8). 서버·도구·대본·실행기·서비스는 이 모듈을 import하지 못한다
+사용자를 가로질러 읽는다(불변식 8). 서버·도구·에이전트·실행기·서비스는 이 모듈을 import하지 못한다
 (`pyproject.toml` 금지 계약). 사용자 id는 사용자별로 나눠 읽는 데만 쓰고 출력하지 않는다. 이메일은
 읽지 않는다. DB는 읽기 전용(`mode=ro`)으로 연다. 기간은 KST 날짜로 [since, until)이다.
 

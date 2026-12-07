@@ -75,7 +75,7 @@ def register_report_app(mcp: FastMCP, ctx: ToolContext, backtests: BacktestServi
         return envelope.ok(chart, ctx.meta())
 
     async def show_debate(card: DebateCard) -> envelope.Response:
-        """찬반 토론의 답과 검증 결과를 대화 안에 카드로 띄운다. debate 대본의 마지막에 부른다.
+        """찬반 토론의 답과 검증 결과를 대화 안에 카드로 띄운다. debate 에이전트의 마지막에 부른다.
 
         쓸 때: 찬반 답과 검증 결과를 모두 보여 준 뒤. 쓰지 않을 때: 토론 전, 백테스트 결과만 볼 때.
         card의 글은 답을 고치지 않고 옮긴다. idea는 사용자 말 그대로 {max_idea}자까지, pro·con은
