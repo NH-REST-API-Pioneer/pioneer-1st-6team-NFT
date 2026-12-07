@@ -161,7 +161,7 @@ ignore_imports = [
 ]
 
 [[tool.importlinter.contracts]]
-name = "서버·도구·대본·실행기·서비스는 운영자 명령(지표·백업·키 전체 폐기)을 부르지 않는다(사용자를 가로지름)"
+name = "서버·도구·에이전트·실행기·서비스는 운영자 명령(지표·백업·키 전체 폐기)을 부르지 않는다(사용자를 가로지름)"
 type = "forbidden"
 source_modules = [
     "nh_mcp.server",
@@ -172,7 +172,7 @@ source_modules = [
 ]
 forbidden_modules = ["nh_mcp.ops.metrics", "nh_mcp.ops.backup", "nh_mcp.ops.revoke_keys"]
 # 불변식 8(2026-11-29 사람 승인, 백업·폐기는 M10). 이 명령들은 운영자가 서버 컨테이너에서만 돌린다.
-# 사용자에게 남의 값이 나가는 길(도구·대본·서버)이 이 모듈들에 닿지 못하게 간접 import도 막는다. 서버가
+# 사용자에게 남의 값이 나가는 길(도구·에이전트·서버)이 이 모듈들에 닿지 못하게 간접 import도 막는다. 서버가
 # 켤 때 잡는 잠금(`nh_mcp.ops.server_lock`)은 명령과 따로 두어 서버가 import한다.
 
 [[tool.importlinter.contracts]]
@@ -182,11 +182,11 @@ source_modules = ["nh_mcp.nh"]
 forbidden_modules = ["nh_mcp.ops"]
 
 [[tool.importlinter.contracts]]
-name = "대본은 domain만 import한다(글만 주고 서비스·시장·NH·guard를 부르지 않음)"
+name = "에이전트는 domain만 import한다(글만 주고 서비스·시장·NH·guard를 부르지 않음)"
 type = "forbidden"
 source_modules = ["nh_mcp.prompts"]
 forbidden_modules = ["nh_mcp.*"]
-# 대본은 도구를 부르라는 글일 뿐이다. 안전은 서버 코드가 맡는다(`safety.md` 첫 줄).
+# 에이전트는 도구를 부르라는 글일 뿐이다. 안전은 서버 코드가 맡는다(`safety.md` 첫 줄).
 ignore_imports = [
     "nh_mcp.prompts -> nh_mcp.domain",
 ]

@@ -1,6 +1,6 @@
 """토론 카드(M11)의 입력 모양과 검사. show_debate(`tools/report.py`)가 쓴다.
 
-카드는 debate 대본의 찬반 답과 검증 결과를 그대로 옮긴 것이다. 카드 위의 숫자는 여기에 없다.
+카드는 debate 에이전트의 찬반 답과 검증 결과를 그대로 옮긴 것이다. 카드 위의 숫자는 여기에 없다.
 backtest_id가 있으면 결과 화면이 get_backtest_chart로 서버가 저장한 숫자를 꺼낸다.
 """
 
@@ -14,7 +14,7 @@ MAX_CLAIM = 400
 MAX_EVIDENCE = 200
 # 검증 문장은 여러 숫자를 대조해 길어진다(200자에서 claude.ai 토론이 한 번 막혔다, 2026-12-04).
 MAX_MISMATCH = 1000
-# 칸 → 넣을 수 있는 근거 수. 1라운드는 셋, 2라운드 반박은 둘까지(debate 대본 6·7번).
+# 칸 → 넣을 수 있는 근거 수. 1라운드는 셋, 2라운드 반박은 둘까지(debate 에이전트 6·7번).
 MAX_POINTS = {"pro": 3, "con": 3, "pro_rebuttal": 2, "con_rebuttal": 2}
 MAX_MISMATCHES = 10
 

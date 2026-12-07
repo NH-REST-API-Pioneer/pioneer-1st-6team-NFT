@@ -59,7 +59,7 @@ def test_admin_lists_and_calls_ping(serve: Serve) -> None:
             return await tools_and_ping(url, "admin-token")
 
     names, result = asyncio.run(scenario())
-    # 조립 재료 없이 붙는 도구는 ping과 대본 도구뿐이다.
+    # 조립 재료 없이 붙는 도구는 ping과 에이전트 도구뿐이다.
     assert names == ["ping", "get_script"]
     assert result == {
         "ok": True,
