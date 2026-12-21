@@ -97,7 +97,7 @@ def test_contract_numbers_come_from_the_limits_that_enforce_them(serve: Serve) -
     text = contract(serve)
     mib = 1024 * 1024
     expected = [
-        f"국내 선물 {MAX_SYMBOLS}개까지",
+        f"선물 {MAX_SYMBOLS}개까지",
         f"(최대 {MAX_LEVELS}단계)",
         f"settings.max_position(1~{MAX_POSITION})",
         f"{RETENTION.days}일 보관",
@@ -172,6 +172,15 @@ def test_contract_covers_option_backtests(serve: Serve) -> None:
     assert f"{high.from_price} 미만 {low.tick}, {high.from_price} 이상 {high.tick}" in text
     # M7a 전 문구("국내 선물만(옵션·해외 없음)")가 남지 않는다.
     assert "옵션·해외 없음" not in text
+
+
+def test_contract_covers_overseas_backtests(serve: Serve) -> None:
+    """M12a: 해외 8품목 선물을 백테스트한다. 한 실행에 minute 또는 day 하나, 금액은 USD,
+    자동 실행은 아직 국내만이다. M12a 전 문구("해외 없음", 범위 밖의 "해외 종목")가 남지 않는다."""
+    text = contract(serve)
+    for needed in ('market="overseas"', "해외 8품목", "USD", "국내만"):
+        assert needed in text, needed
+    assert "해외 없음" not in text and "해외 종목" not in text
 
 
 def test_contract_covers_option_auto_runs(serve: Serve) -> None:

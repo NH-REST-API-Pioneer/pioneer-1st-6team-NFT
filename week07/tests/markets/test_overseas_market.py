@@ -12,11 +12,11 @@ open-interest, order-history, order-error, orderable-quantity-*. 차트는 실�
 """
 
 import asyncio
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
 import pytest
-from overseas_world import OverseasWorld, body, recorded, with_rows
+from overseas_world import OverseasWorld, body, recorded, rows_of, with_rows
 
 from nh_mcp.domain import (
     KST,
@@ -34,6 +34,7 @@ from nh_mcp.markets.domestic import CandleSeries, Fill, Interval, JsonObject, No
 from nh_mcp.markets.overseas import (
     CHART_DAILY,
     CHART_MINUTE,
+    CHART_PAGE_ROWS,
     CUMULATIVE_PL,
     DEPOSIT,
     OPEN_INTEREST,
@@ -43,7 +44,9 @@ from nh_mcp.markets.overseas import (
     PRICE,
     OverseasMarket,
 )
+from nh_mcp.nh import limits
 from nh_mcp.nh.client import Rejected
+from nh_mcp.services.backtest import MAX_BARS
 
 TODAY = date(2026, 12, 1)  # fakes.T0(KST 10:00)
 MINUTE_KEYS = ("99999999", "20261127154500" + "9" * 18, "20261127023000" + "9" * 18)
@@ -307,6 +310,39 @@ def test_a_repeated_nxt_key_stops_without_claiming_the_whole_period() -> None:
     assert not series.complete
     assert len(series.candles) == 8
     assert len(setup.sent(CHART_MINUTE)) == 2
+
+
+def test_minute_candles_page_back_until_a_whole_backtest_stream_is_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """백테스트는 흐름마다 MAX_BARS개 1분봉을 원한다. NH는 월물의 첫 거래까지 준다(측정 2026-12-10)
+    그래서 한 쪽 495행이면 51쪽을 따라가 MAX_BARS개를 다 받는다. 초당 호출 제한은 tests/nh에서
+    보므로 여기서는 풀어 둔다(51번을 초당 10번으로 기다리면 5초다)."""
+    monkeypatch.setitem(limits.PER_SECOND, "quote", 1000)
+    setup = Setup()
+    rows = int(CHART_PAGE_ROWS["minute"])
+    pages = -(-MAX_BARS // rows)
+    keys = [MINUTE_KEYS[0], *(f"{n:014d}" + "9" * 18 for n in range(1, pages + 1))]
+    newest = at(date(2026, 11, 28), "2359")
+    recorded_page = body("chart-minute-1")
+    template = rows_of(recorded_page)[0]
+    for page in range(pages):
+        stamps = [newest - timedelta(minutes=page * rows + i) for i in range(rows)]
+        filled = [
+            template
+            | {"occurs1_ref_dt": s.strftime("%Y%m%d"), "occurs1_exch_tm": s.strftime("%H%M%S")}
+            for s in stamps
+        ]
+        reply = with_rows(recorded_page, filled) | {"nxt_key": keys[page + 1]}
+        setup.nh.reply_where(CHART_MINUTE, "nxt_key", keys[page], reply)
+
+    series = setup.candles("minute", (date(2026, 11, 1), date(2026, 11, 28)), limit=MAX_BARS)
+
+    assert series.complete
+    assert len(series.candles) == MAX_BARS
+    assert series.candles[-1].at == newest
+    assert series.candles[0].at == newest - timedelta(minutes=MAX_BARS - 1)
+    assert len(setup.sent(CHART_MINUTE)) == pages
 
 
 def test_daily_candles_walk_two_pages_at_midnight_kst() -> None:

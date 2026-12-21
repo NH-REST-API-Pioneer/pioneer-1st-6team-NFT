@@ -21,6 +21,7 @@ from nh_mcp import envelope
 from nh_mcp.domain import (
     KST,
     JsonValue,
+    Market,
     ModelHash,
     OptionKind,
     OptionSet,
@@ -53,7 +54,7 @@ from nh_mcp.strategies.examples import (
     SCALE_IN_LIMIT,
     TICK_MOMENTUM,
 )
-from nh_mcp.tools.context import DOMESTIC_ONLY, ToolContext, Whole, whole
+from nh_mcp.tools.context import ToolContext, Whole, whole
 from nh_mcp.tools.contract import CONTRACT_URI, contract_text
 from nh_mcp.tools.order import MAX_SYMBOL_LENGTH
 from nh_mcp.tools.report import REPORT_URI, register_report_app
@@ -255,9 +256,13 @@ def _settings(raw: BacktestSettings | None) -> tuple[int, str] | str:
 
 
 def _request(
-    strategy: StrategyCode, data: BacktestData, settings: BacktestSettings | None, today: date
+    strategy: StrategyCode,
+    data: BacktestData,
+    settings: BacktestSettings | None,
+    market: Market,
+    today: date,
 ) -> BacktestRequest | str:
-    """서비스에 넘길 요청, 또는 입력이 잘못됐다고 알려 줄 문장."""
+    """서비스에 넘길 요청, 또는 입력이 잘못됐다고 알려 줄 문장. 시장에 맞는지는 서비스가 본다."""
     parsed = parse_strategy(strategy)
     if isinstance(parsed, str):
         return parsed
@@ -276,7 +281,17 @@ def _request(
         return terms
     code, params, model = parsed
     position, fee = terms
-    return BacktestRequest(code, params, streams, span, position, Decimal(fee), model, options)
+    return BacktestRequest(
+        code=code,
+        params=params,
+        streams=streams,
+        period=span,
+        max_position=position,
+        fee_per_fill=Decimal(fee),
+        market=market,
+        model=model,
+        options=options,
+    )
 
 
 def register_backtest_tools(
@@ -367,7 +382,7 @@ def register_backtest_tools(
         strategy: StrategyCode,
         data: BacktestData,
         settings: BacktestSettings | None = None,
-        market: str = "domestic",
+        market: Market = "domestic",
     ) -> envelope.Response:
         """AI가 짠 전략 코드를 격리 환경에서 과거 봉·틱으로 돌려 성과를 잰다. 주문은 나가지 않는다.
         범위와 제약은 strategy://contract.
@@ -434,7 +449,7 @@ def register_backtest_tools(
         예제의 data는 리소스 설명에 있다.
         data: {"streams": {종목코드: ["minute"(1분봉), "day"(일봉), "tick"(체결), "book"(호가)
         가운데 하나 이상]}, "start": "YYYY-MM-DD", "end": "YYYY-MM-DD"}. 종목코드는
-        search_symbol 결과의 국내 선물만, 5개까지. 봉 실행은 흐름마다 봉이 {max_bars}개를
+        search_symbol(같은 market) 결과의 선물만, 5개까지. 봉 실행은 흐름마다 봉이 {max_bars}개를
         넘으면 가장 최근 {max_bars}개만 받고, 모두 합쳐 {max_events}개를 넘으면 가장 최근
         {max_events}개만 넣는다. 체결·호가는 그 사용자가 set_tick_recording으로 저장을 켠 뒤에
         받은 것만 있다(NH는 지난 체결·호가를 주지 않는다. 저장한 기간은 get_strategy_data).
@@ -449,13 +464,19 @@ def register_backtest_tools(
         "옵션" 묶음을 켜지 않았으면 RISK_BLOCKED(options_off). 기초자산 가격은 streams에 선물
         1분봉을 넣어 받는다. 어느 옵션을 쓸지는 코드가 ctx.contracts를 보고 고른다.
         settings: {"max_position": |position| 상한(1~100, 기본 1), "fee_per_fill": 체결
-        1건·1계약당 수수료(숫자만 쓴 문자열, 기본 "0")}. market은 "domestic"만 된다.
-        결과: totals(합계)와 symbols(종목별) 지표, trades(끝난 거래, 가장 최근 50건),
+        1건·1계약당 수수료(그 시장 통화, 숫자만 쓴 문자열, 기본 "0")}.
+        market: "domestic"(기본, 국내) 또는 "overseas"(해외 CME 8품목 선물). 한 실행은 한 시장이다.
+        해외는 모든 종목이 "minute" 또는 "day" 같은 흐름 하나여야 한다(CME 거래일이 KST 08:00에
+        시작해 다음 날 07:00에 끝나서, 섞으면 그날 일봉이 새벽 1분봉보다 먼저 들어가 미래를 본다).
+        해외는 "tick"·"book"과 data.options를 받지 않는다(INVALID_INPUT). 해외 키가 없으면
+        KEY_NOT_REGISTERED.
+        결과: market, currency(금액의 통화, 국내 "KRW"·해외 "USD"), totals(합계)와
+        symbols(종목별) 지표, trades(끝난 거래, 가장 최근 50건),
         open_positions(끝까지 남은 포지션, 마지막 가격으로 평가만 하고 net_pnl에 넣지
         않는다), pending_orders(끝까지 체결되지 않은 주문), coverage(종목·흐름마다 넣은
         범위: 봉은 first_bar_at·last_bar_at·bars, 체결·호가는 first_event_at·last_event_at·
         events·gaps(빈 구간의 total과 가장 최근 20개의 start·end·reason), 그리고 truncated),
-        events(넣은 이벤트 수). 금액은 원 단위 문자열이고, fees에는 남은 포지션의 수수료도
+        events(넣은 이벤트 수). 금액은 currency 단위 문자열이고, fees에는 남은 포지션의 수수료도
         들어 있다. data.options가 있으면 더해진다: no_price(시세가 없어 버린 주문의 count와 최근
         50건 recent), expired_limits, combo(outputs·filled·unfilled·rejected), 옵션 coverage의
         days_with_bars(봉이 0개인 종목도 있다), 옵션 open_positions의 mark_at(평가한 봉의 시각).
@@ -467,9 +488,7 @@ def register_backtest_tools(
         user_id = ctx.user_id()
         if not limiter.allow(user_id, BACKTEST_BUCKET):
             return ctx.too_many()
-        if market != "domestic":
-            return ctx.invalid(DOMESTIC_ONLY)
-        request = _request(strategy, data, settings, ctx.clock().astimezone(KST).date())
+        request = _request(strategy, data, settings, market, ctx.clock().astimezone(KST).date())
         if isinstance(request, str):
             return ctx.invalid(request)
 
@@ -478,6 +497,8 @@ def register_backtest_tools(
             start, end = request.period
             answer: dict[str, JsonValue] = {
                 "backtest_id": outcome.backtest_id,
+                "market": request.market,
+                "currency": outcome.currency,
                 "code_hash": outcome.code_hash,
                 "model_hash": request.model,
                 "period": {"start": start.isoformat(), "end": end.isoformat()},

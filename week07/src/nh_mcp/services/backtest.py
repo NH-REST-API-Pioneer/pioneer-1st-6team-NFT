@@ -10,12 +10,13 @@
 
 옵션 종목 묶음(`data.options`, M7a)이 있으면 서버가 종목 마스터에서 범위에 맞는 코스피200 월물
 옵션을 골라 흐름 `minute`으로 더한다. 고른 종목은 출력할 수 있는 종목이 되고 `ctx.contracts`에
-들어간다. 흐름(`streams`)의 종목은 지금처럼 국내 선물만이다.
+들어간다. 흐름(`streams`)의 종목은 요청한 시장(`market`)의 선물이다. 해외(M12a)는 봉 실행만이고
+한 실행에 1분봉 또는 일봉 하나다(`check_market`). 금액은 그 시장의 통화다.
 
 전략 코드는 이 프로세스에서 실행하거나 파싱하지 않는다. 해시하고 저장하고 실행기로 넘기기만 한다.
 모델 파일도 열어 보지 않는다. 그 사용자의 파일 바이트를 읽어 실행기로 넘기기만 한다.
-순서: 입력 크기 → 옵션 고르기(`resolve_options`, "옵션" 기능이 먼저) → 흐름 종목(국내 선물만) →
-사용자별 자리 → 모델 파일 → 데이터 → 데이터 양 → 틱 크기 → 실행기 → 성과 → 기록.
+순서: 입력 크기·시장 → 옵션 고르기(`resolve_options`, "옵션" 기능이 먼저) → 흐름 종목(그 시장
+선물) → 사용자별 자리 → 모델 파일 → 데이터 → 데이터 양 → 틱 크기 → 실행기 → 성과 → 기록.
 성과는 실행기가 돌려준 출력으로 서버가 체결 계산을 다시 돌려 낸다. 실행기의 계산을 믿지 않는다.
 틱 크기를 데이터보다 나중에 본다. 틱 표는 키가 없을 때 None을 돌려주므로, 먼저 보면 키 없음이
 "틱 모름"으로 보이기 때문이다(봉 조회와 틱 실행의 키 확인이 KeyMissing을 낸다).
@@ -37,6 +38,7 @@ from nh_mcp.domain import (
     Clock,
     Contract,
     JsonValue,
+    Market,
     MarketEvent,
     ModelHash,
     OptionSet,
@@ -51,8 +53,8 @@ from nh_mcp.domain import (
     option_set_data,
     strike_text,
 )
+from nh_mcp.markets.base import ProductRules
 from nh_mcp.markets.domestic import CandleSeries, Interval
-from nh_mcp.markets.domestic_products import DomesticProducts
 from nh_mcp.models.store import ModelStore
 from nh_mcp.realtime.feed import Recorded, recorded_events
 from nh_mcp.sandbox.client import SandboxBusy, SandboxClient, SandboxDown
@@ -106,7 +108,8 @@ DATA_SHORT = "data_short"
 LATE_START_GRACE = timedelta(days=5)
 
 NOT_FUTURE = (
-    "백테스트는 국내 선물 종목만 됩니다. search_symbol 결과에서 kind가 future인 종목을 고르세요."
+    "흐름(streams)에는 선물 종목만 넣을 수 있습니다. 그 시장의 search_symbol 결과에서 kind가 "
+    "future인 종목을 고르세요."
 )
 NO_MODEL = (
     "그런 모델 파일이 없습니다. 사용자가 모델 파일 화면(/models)에 올린 파일의 SHA-256을 "
@@ -150,6 +153,19 @@ MIXED = (
     "그 분이 끝나고 몇 초 뒤에 오고 그사이 다음 분의 체결이 먼저 와서, 섞으면 실시간과 같은 순서로 "
     f"넣을 수 없기 때문입니다. 1분봉이 필요하면 전략 안에서 체결로 만드세요(예제 {TICK_EXAMPLE}). "
     '"day"(일봉)는 같이 넣을 수 있습니다(그날이 끝난 뒤 다음 거래일 첫 이벤트 앞에 들어갑니다).'
+)
+# 해외(M12a)에서 받지 않는 것.
+OVERSEAS_ONE_BAR = (
+    '해외 백테스트는 한 실행에 "minute"(1분봉) 또는 "day"(일봉) 하나만 넣습니다. 모든 종목이 같은 '
+    "흐름 하나여야 합니다. CME 거래일은 KST 08:00에 시작해 다음 날 07:00에 끝나서, 섞으면 그날 "
+    "일봉이 그날 새벽 1분봉보다 먼저 들어가 미래를 볼 수 있기 때문입니다."
+)
+OVERSEAS_NO_TICKS = (
+    '해외 백테스트는 "tick"·"book" 흐름을 받지 않습니다(해외 체결·호가는 저장하지 않습니다). '
+    '"minute" 또는 "day" 하나로 바꿔 주세요.'
+)
+OVERSEAS_NO_OPTIONS = (
+    "data.options는 코스피200 월물 옵션 전용이라 해외 백테스트에는 쓸 수 없습니다. 빼 주세요."
 )
 NO_RECORDING = (
     "기간 안에 저장한 데이터가 없는 흐름이 있습니다: {names}. 체결·호가는 set_tick_recording으로 "
@@ -209,6 +225,8 @@ class BacktestRequest:
     period: tuple[date, date]
     max_position: int
     fee_per_fill: Decimal
+    # 이 실행의 시장 하나. 흐름 종목, 봉, 틱·승수, 금액(수수료 포함)의 통화가 모두 이 시장 것이다.
+    market: Market
     # 사용자가 올린 모델 파일의 해시. 없으면 모델 없이 돈다.
     model: ModelHash | None = None
     # 옵션 종목 묶음의 범위(M7a). 없으면 흐름의 선물만 돈다.
@@ -305,6 +323,8 @@ class BacktestOutcome:
     code_hash: str
     feed: Feed
     backtest_id: int
+    # 금액의 통화(그 시장의 통화, 국내 KRW·해외 USD).
+    currency: str
 
 
 def code_hash(code: str) -> str:
@@ -346,7 +366,8 @@ def run_key(
 ) -> RunKey:
     """같은 백테스트인지 가르는 값. `preview_strategy`도 이 함수로 맞춘다.
 
-    모델·옵션 종목 묶음이 없으면 그 칸은 None이다.
+    모델·옵션 종목 묶음이 없으면 그 칸은 None이다. 시장은 국내다(`preview_strategy`는 아직
+    국내만). 해외 백테스트는 서비스가 시장 칸을 요청의 시장으로 바꿔 남긴다.
     """
     return RunKey(
         "domestic",
@@ -386,6 +407,23 @@ def check_streams(streams: Streams) -> str | None:
     return None
 
 
+def check_market(market: Market, streams: Streams, options: OptionSet | None) -> str | None:
+    """이 시장에서 돌릴 수 있는 흐름·옵션이면 None, 아니면 알려 줄 문장. 국내는 늘 None이다.
+
+    해외는 봉 실행만이고 모든 종목이 "minute" 또는 "day" 같은 흐름 하나여야 하며, 옵션 종목 묶음이
+    없다(M12a).
+    """
+    if market == "domestic":
+        return None
+    if options is not None:
+        return OVERSEAS_NO_OPTIONS
+    if tick_run(streams):
+        return OVERSEAS_NO_TICKS
+    if len(frozenset[Stream]().union(*streams.values())) > 1:
+        return OVERSEAS_ONE_BAR
+    return None
+
+
 def check_options(options: OptionSet | None, period: tuple[date, date]) -> str | None:
     """옵션 종목 묶음을 이 기간과 같이 돌릴 수 있으면 None, 아니면 알려 줄 문장."""
     if options is not None and period[1] > options.expiry:
@@ -421,14 +459,16 @@ def check_settings(max_position: int, fee_per_fill: Decimal) -> str | None:
     return None
 
 
-async def futures(queries: QueryService, user_id: UserId, streams: Streams) -> list[Contract]:
-    """흐름의 종목을 종목 마스터에서 찾는다(종목코드 순).
+async def futures(
+    queries: QueryService, user_id: UserId, streams: Streams, *, market: Market = "domestic"
+) -> list[Contract]:
+    """흐름의 종목을 그 시장의 종목 마스터에서 찾는다(종목코드 순).
 
-    없으면 UnknownSymbol(모르면 막는다), 국내 선물이 아니면 StrategyInvalid.
+    없으면 UnknownSymbol(모르면 막는다), 선물이 아니면 StrategyInvalid.
     """
     contracts: list[Contract] = []
     for symbol in sorted(streams):
-        contract = await queries.contract(user_id, "domestic", symbol)
+        contract = await queries.contract(user_id, market, symbol)
         if contract.kind != "future":
             raise StrategyInvalid(f"{NOT_FUTURE} (선물이 아닌 종목: {symbol})")
         contracts.append(contract)
@@ -769,11 +809,13 @@ def _line(points: Iterable[charts.Point]) -> dict[str, JsonValue]:
     return {"t": t, "v": v}
 
 
-def chart_data(report: EventReport, events: Iterable[MarketEvent]) -> dict[str, JsonValue]:
+def chart_data(
+    report: EventReport, events: Iterable[MarketEvent], currency: str
+) -> dict[str, JsonValue]:
     """결과 화면의 차트(M11). 성공한 실행에만 저장하고 get_backtest_chart가 그대로 돌려준다.
 
     자산은 시장 이벤트마다의 자본을, 가격은 종목마다의 종가·체결가를 줄인 것이다
-    (`services/charts.py`). 금액·가격은 문자열이다. 백테스트는 국내만이라 통화는 원이다.
+    (`services/charts.py`). 금액·가격은 문자열이고 currency는 그 실행 시장의 통화다.
     """
     equity = [(p.at, p.equity) for p in report.equity]
     marks: list[JsonValue] = [
@@ -787,7 +829,7 @@ def chart_data(report: EventReport, events: Iterable[MarketEvent]) -> dict[str, 
         for m in charts.marks(report.trades, report.open_positions)
     ]
     return {
-        "currency": "KRW",
+        "currency": currency,
         "span": [_stamp(equity[0][0]), _stamp(equity[-1][0])] if equity else [],
         "totals": report_data(report)["totals"],
         "equity": _line(charts.extremes(equity)),
@@ -894,15 +936,17 @@ class _Run:
     request: BacktestRequest
     key: RunKey
     feed: Feed
+    currency: str
 
 
 @dataclass(frozen=True)
 class Sources:
-    """실행기에 넣을 것을 가져오는 곳: NH 봉·종목, 종목 틱 표, 사용자가 올린 모델 파일, 저장한
-    체결·호가(ticks.db는 수신기가 켜질 때 열리므로 쓸 때 꺼낸다), "옵션" 기능과 월물 옵션 목록."""
+    """실행기에 넣을 것을 가져오는 곳: NH 봉·종목, 시장마다의 종목 틱 표, 사용자가 올린 모델 파일,
+    저장한 체결·호가(ticks.db는 수신기가 켜질 때 열리므로 쓸 때 꺼낸다), "옵션" 기능과 월물 옵션
+    목록."""
 
     queries: QueryService
-    products: DomesticProducts
+    products: Mapping[Market, ProductRules]
     models: ModelStore
     tick_store: Callable[[], ticks.TickStore]
     options: OptionService
@@ -977,6 +1021,7 @@ class BacktestService:
     async def run(self, user_id: UserId, request: BacktestRequest) -> BacktestOutcome:
         problem = (
             check_strategy(request.code, request.params)
+            or check_market(request.market, request.streams, request.options)
             or check_streams(request.streams)
             or check_settings(request.max_position, request.fee_per_fill)
             or check_options(request.options, request.period)
@@ -984,15 +1029,19 @@ class BacktestService:
         if problem is not None:
             raise StrategyInvalid(problem)
         declared = await self._declared(user_id, request)
+        currency = self._queries.currency(request.market)
         self._take(user_id)
         handed_off = False
         try:
             model = await self._model(user_id, request.model)
             feed = await self._feed(user_id, request, declared)
-            key = run_key(
-                request.code, request.params, request.streams, request.model, request.options
+            key = replace(
+                run_key(
+                    request.code, request.params, request.streams, request.model, request.options
+                ),
+                market=request.market,
             )
-            run = _Run(user_id, request, key, feed)
+            run = _Run(user_id, request, key, feed, currency)
             short = feed.shortage()
             if short is not None:
                 self._save(run, DATA_SHORT, None)
@@ -1016,7 +1065,7 @@ class BacktestService:
         self._tasks.add(task)
         task.add_done_callback(self._settle)
         report, backtest_id = await asyncio.shield(task)
-        return BacktestOutcome(report, key.code_hash, feed, backtest_id)
+        return BacktestOutcome(report, key.code_hash, feed, backtest_id, currency)
 
     def chart(self, user_id: UserId, backtest_id: int) -> dict[str, JsonValue] | None:
         """이 사용자의 성공한 실행 backtest_id의 차트. 남의 것·없는 것·실패한 실행은 None이다."""
@@ -1034,7 +1083,7 @@ class BacktestService:
             if options is None
             else await resolve_options(self._options, user_id, options, streams, DATA_OPTIONS)
         )
-        contracts = await futures(self._queries, user_id, streams)
+        contracts = await futures(self._queries, user_id, streams, market=request.market)
         symbols = [c.symbol for c in picked]
         declared = with_option_streams(streams, symbols)
         return Declared(declared, [*contracts, *picked], frozenset(symbols))
@@ -1051,7 +1100,7 @@ class BacktestService:
     async def _feed(self, user_id: UserId, request: BacktestRequest, declared: Declared) -> Feed:
         """봉 실행은 NH 봉(고른 옵션의 1분봉 포함), 틱 실행은 저장한 체결·호가와 NH 일봉."""
         if not tick_run(request.streams):
-            fetched = await self._bars(user_id, declared.streams, request.period)
+            fetched = await self._bars(user_id, request.market, declared.streams, request.period)
             return build_feed(fetched, request.period[0], declared.options)
         # 체결·호가는 키 없이도 읽히지만 틱 크기는 키로 받는다. 모르는 채로 돌리지 않는다.
         if "domestic" not in nh_keys.registered_markets(self._conn, user_id):
@@ -1060,21 +1109,22 @@ class BacktestService:
         recording = await asyncio.to_thread(
             read_recording, self._tick_store(), user_id, request.streams, request.period
         )
-        bars = await self._bars(user_id, request.streams, request.period)
+        bars = await self._bars(user_id, request.market, request.streams, request.period)
         days = {symbol: series for (symbol, _), series in bars.items()}
         return build_tick_feed(recording, days)
 
     async def _bars(
-        self, user_id: UserId, streams: Streams, period: tuple[date, date]
+        self, user_id: UserId, market: Market, streams: Streams, period: tuple[date, date]
     ) -> dict[tuple[str, Interval], CandleSeries]:
-        """봉 흐름마다 봉을 받는다(종목코드 순, 간격 순). 흐름마다 가장 최근 MAX_BARS개까지."""
+        """그 시장의 봉 흐름마다 봉을 받는다(종목코드 순, 간격 순). 흐름마다 가장 최근
+        MAX_BARS개까지."""
         fetched: dict[tuple[str, Interval], CandleSeries] = {}
         for symbol, names in sorted(streams.items()):
             for name in sorted(names):
                 interval = BAR_STREAMS.get(name)
                 if interval is None:
                     continue
-                contract = await self._queries.contract(user_id, "domestic", symbol)
+                contract = await self._queries.contract(user_id, market, symbol)
                 fetched[(symbol, interval)] = await self._queries.candle_series(
                     user_id, contract, interval, period, MAX_BARS
                 )
@@ -1083,10 +1133,11 @@ class BacktestService:
     async def _terms(
         self, user_id: UserId, contracts: list[Contract], fee_per_fill: Decimal
     ) -> dict[str, SymbolTerms]:
-        """종목마다 체결 조건: 종목 정보의 가격대별 틱과 승수, 요청한 수수료. 틱을 모르면 막는다."""
+        """종목마다 체결 조건: 그 종목 시장의 가격대별 틱과 승수, 요청한 수수료. 틱을 모르면
+        막는다."""
         terms: dict[str, SymbolTerms] = {}
         for contract in contracts:
-            rules = await self._products.rules_for(user_id, contract)
+            rules = await self._products[contract.market].rules_for(user_id, contract)
             if rules is None:
                 raise StrategyInvalid(
                     f"{contract.symbol} 종목의 틱 크기를 확인하지 못해 백테스트할 수 없습니다."
@@ -1128,7 +1179,7 @@ class BacktestService:
             except ValueError:
                 # 출력 줄 수가 넣은 이벤트와 맞지 않는다. 실행기의 답을 못 믿으니 기록하지 않는다.
                 raise RunnerUnavailable() from None
-            chart = _canonical(chart_data(report, job.events))
+            chart = _canonical(chart_data(report, job.events, run.currency))
             backtest_id = self._save(run, backtests.SUCCESS, _canonical(report_data(report)), chart)
             return report, backtest_id
         finally:

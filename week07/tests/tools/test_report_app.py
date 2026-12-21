@@ -98,3 +98,12 @@ def test_screen_calls_only_tools_the_server_lists_for_the_screen(serve: Serve) -
     }
     assert called == {"get_backtest_chart"}
     assert called <= for_screen
+
+
+def test_screen_shows_amounts_in_the_currency_the_result_names() -> None:
+    """금액 단위는 결과(answer.data.currency)나 차트(chart.currency)의 통화다. 해외(USD)는 "$"로,
+    통화가 없는 옛 결과는 원으로 쓴다(M12a)."""
+    screen = (APPS / "report.html").read_text(encoding="utf-8")
+
+    for needed in ("answer.data.currency", "chart.currency", '"USD"', '"KRW"'):
+        assert needed in screen, needed

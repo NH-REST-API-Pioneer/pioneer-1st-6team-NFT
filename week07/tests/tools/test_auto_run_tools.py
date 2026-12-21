@@ -152,7 +152,7 @@ class Bench:
         register_strategy_tools(self.mcp, ctx, self.strategies, limiter)
         sources = Sources(
             QueryService({"domestic": domestic}),
-            DomesticProducts(rig.pool, timer),
+            {"domestic": DomesticProducts(rig.pool, timer)},
             self.models,
             lambda: rig.recorder.store,
             self.options,

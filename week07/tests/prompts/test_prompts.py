@@ -317,3 +317,11 @@ def test_script_tool_description_names_every_agent(serve: Serve, seen: Seen) -> 
 
     assert [name for name in seen.prompts if name not in text] == []
     assert ".claude/agents" in text
+
+
+def test_debate_backtests_overseas_too(seen: Seen) -> None:
+    """M12a: 해외도 백테스트한다. 해외는 한 실행에 "minute" 또는 "day" 하나, 금액은 currency다."""
+    text = seen.texts[("debate", "overseas")]
+
+    assert "백테스트를 하지 않는다" not in text
+    assert missing(text, ("해외(overseas)도 backtest_strategy로 백테스트한다",)) == []

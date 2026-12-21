@@ -413,6 +413,18 @@ def test_a_backtest_with_an_option_set_never_backs_a_futures_preview() -> None:
     assert desk.tokens() == []
 
 
+def test_an_overseas_backtest_never_backs_a_domestic_preview() -> None:
+    """코드·파라미터·흐름이 같아도 해외(M12a)로 돌린 백테스트는 국내 전략의 근거가 되지 못한다."""
+    desk = Desk(with_run=False)
+    add_run(desk.conn, desk.user, replace(key_for(), market="overseas"))
+
+    with pytest.raises(RiskBlocked) as caught:
+        go(desk)
+
+    assert caught.value.rule == NOT_BACKTESTED
+    assert desk.tokens() == []
+
+
 def test_another_symbol_is_not_backtested() -> None:
     desk = Desk()  # 기록은 SYMBOL 것
 

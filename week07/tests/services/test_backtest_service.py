@@ -101,6 +101,7 @@ REQUEST = BacktestRequest(
     period=(date(2026, 11, 2), date(2026, 11, 30)),
     max_position=1,
     fee_per_fill=Decimal("1000"),
+    market="domestic",
 )
 
 
@@ -260,7 +261,7 @@ class Lab:
         self.ticks = ticks.TickStore(ticks.connect(":memory:"))
         sources = Sources(
             QueryService({"domestic": domestic}),
-            DomesticProducts(self.world.pool, clock),
+            {"domestic": DomesticProducts(self.world.pool, clock)},
             self.world.models,
             lambda: self.ticks,
             OptionService(self.conn, clock, DomesticOptions(self.world.pool, master, clock)),
