@@ -18,9 +18,12 @@ import pytest
 from conftest import Serve
 from fakes import ADMIN, SETTINGS, T0, FakeNH, World, by_bar, options_on, scripted
 from fastmcp import Client
+from overseas_world import body as recorded_abroad
+from overseas_world import stock
 
 from nh_mcp.auth.web import KEYS_PATH
 from nh_mcp.domain import KST, Target, UserId
+from nh_mcp.markets import overseas
 from nh_mcp.markets.domestic import CHART_DAILY
 from nh_mcp.markets.domestic_products import PRODUCT_DETAIL
 from nh_mcp.nh.client import Credentials
@@ -174,11 +177,16 @@ def test_backtest_tool_is_registered_with_orders_off(serve: Serve) -> None:
     for needed in ("ctx.model_path", "strategy.model", "http://localhost:8000/models 화면"):
         assert needed in tool.description, needed
     assert MODELS_URL_SLOT not in tool.description
+    # 해외 백테스트(M12a): 한 실행에 1분봉 또는 일봉 하나, 금액은 그 시장 통화.
+    for needed in ('"overseas"', "KST 08:00", "currency", "USD"):
+        assert needed in tool.description, needed
     for section in ("쓸 때:", "쓰지 않을 때:", "다음:"):
         assert section in tool.description, section
     schema = tool.input_schema
     assert set(schema["properties"]) == {"strategy", "data", "settings", "market"}
     assert schema["required"] == ["strategy", "data"]
+    # market은 국내·해외 둘만 받는 열거형이다. 다른 값은 FastMCP가 입력 검사에서 거부한다.
+    assert schema["properties"]["market"]["enum"] == ["domestic", "overseas"]
     data = schema["properties"]["data"]
     assert set(data["properties"]) == {"streams", "options", "start", "end"}
     assert data["required"] == ["streams", "start", "end"]
@@ -236,6 +244,8 @@ TARGETS = {
 #   1377000, 1600000, 1540000 → 최대 낙폭 1472000 - 1377000 = 95,000.00
 EXPECTED: dict[str, Any] = {
     "backtest_id": 1,
+    "market": "domestic",
+    "currency": "KRW",
     "code_hash": hashlib.sha256(CODE.encode("utf-8")).hexdigest(),
     "model_hash": None,
     "period": {"start": "2026-11-02", "end": "2026-11-30"},
@@ -365,7 +375,6 @@ SIX_SYMBOLS = {f"A016C00{i}": ["day"] for i in range(6)}
         args(settings={"fee_per_fill": "1e3"}),
         args(settings={"fee_per_fill": "NaN"}),
         args(settings={"fee_per_fill": "\uff11\uff10"}),
-        args(market="overseas"),
     ],
 )
 def test_input_limits(serve: Serve, arguments: dict[str, Any]) -> None:
@@ -624,7 +633,7 @@ def test_rate_limited_before_anything_runs(serve: Serve) -> None:
     world = lab()
     limit = LIMITS[BACKTEST_BUCKET]
     assert limit == 10
-    bad = args(market="overseas")
+    bad = args(data=data(streams={}))
 
     results = asyncio.run(_calls(serve, world, [bad] * (limit + 1)))
 
@@ -929,3 +938,98 @@ def test_chart_tool_is_for_the_screen_only(serve: Serve) -> None:
     assert tool.meta is not None
     assert tool.meta["ui"] == {"visibility": ["app"]}
     assert tool.annotations is not None and tool.annotations.read_only_hint is True
+
+
+# ---- 해외 백테스트(M12a) ------------------------------------------------------
+
+ES = "ESZ26"  # 미니 S&P 500 202612: 틱 0.25, 승수 50, 만기 2026-12-18(녹화)
+# 녹화한 ESZ26 1분봉 세 쪽(2026-11-27 00:00 ~ 11-28 00:00 KST, 쪽마다 4행만 남김)을 묻는 nxt_key.
+MINUTE_KEYS = ("99999999", "20261127154500" + "9" * 18, "20261127023000" + "9" * 18)
+OVERSEAS_DATA: dict[str, Any] = {
+    "streams": {ES: ["minute"]},
+    "start": "2026-11-27",
+    "end": "2026-11-28",
+}
+# 봉 12개 가운데 첫 봉(00:00)에서 사고 일곱째 봉(15:44)에서 정리한다.
+OVERSEAS_SIGNALS = ["buy", *["none"] * 5, "exit", *["none"] * 5]
+
+
+def overseas_lab(with_key: bool = True) -> Lab:
+    """국내 키에 더해 해외 키를 등록한 admin, 녹화한 해외 품목 표·만기와 ESZ26 1분봉 세 쪽."""
+    built = Lab()
+    stock(built.nh)
+    for key, n in zip(MINUTE_KEYS, (1, 2, 3), strict=True):
+        page = recorded_abroad(f"chart-minute-{n}")
+        built.nh.reply_where(overseas.CHART_MINUTE, "nxt_key", key, page)
+    if with_key:
+        user = users.get_or_create(built.world.conn, "g-admin", ADMIN, T0)
+        credentials = Credentials("fake-os-key-0000", "fake-os-secret-0000")
+        asyncio.run(built.world.store.register(user, "overseas", credentials))
+    return built
+
+
+def test_an_overseas_minute_backtest_uses_the_overseas_terms_and_dollars(serve: Serve) -> None:
+    built = overseas_lab()
+    built.world.sandbox.reply(scripted(OVERSEAS_SIGNALS))
+    arguments = args(data=OVERSEAS_DATA, settings={"fee_per_fill": "2.5"}, market="overseas")
+
+    ran, [chart] = asyncio.run(
+        _backtest_then_chart(serve, built.world, arguments, [("admin-token", 1)])
+    )
+
+    assert ran["ok"] is True, ran
+    answer = ran["data"]
+    assert (answer["market"], answer["currency"]) == ("overseas", "USD")
+    # 손 계산: 00:01 시가 7249.25 + 1틱 0.25 = 7249.50에 사고, 15:45 시가 7325.00 - 0.25 =
+    # 7324.75에 판다. (7324.75 - 7249.50) * 승수 50 = 3762.50, 수수료 2건 * 2.5달러 = 5.
+    totals = answer["totals"]
+    assert (totals["trades"], totals["fills"]) == (1, 2)
+    assert (Decimal(totals["net_pnl"]), Decimal(totals["fees"])) == (Decimal("3757.50"), 5)
+    assert answer["coverage"][ES]["minute"]["bars"] == 12
+    [job] = built.world.sandbox.jobs
+    terms = cast(dict[str, dict[str, Any]], job["terms"])[ES]
+    assert [[Decimal(low), Decimal(tick)] for low, tick in terms["ticks"]] == [[0, Decimal("0.25")]]
+    assert Decimal(terms["multiplier"]) == 50
+    assert chart["ok"] is True, chart
+    assert chart["data"]["currency"] == "USD"
+    assert chart["data"]["totals"] == totals
+    stored = built.world.conn.execute("SELECT market FROM backtest_runs").fetchall()
+    assert [tuple(row) for row in stored] == [("overseas",)]
+
+
+def test_an_overseas_backtest_without_the_overseas_key_is_key_not_registered(
+    serve: Serve,
+) -> None:
+    built = overseas_lab(with_key=False)
+
+    result = run(serve, built.world, args(data=OVERSEAS_DATA, market="overseas"))
+
+    assert result["error"]["code"] == "KEY_NOT_REGISTERED"
+    assert built.world.sandbox.jobs == []
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        # CME 거래일(KST 08:00~다음 날 07:00) 때문에 1분봉·일봉을 섞으면 미래를 본다.
+        ({"streams": {ES: ["minute", "day"]}}, "KST 08:00"),
+        ({"streams": {ES: ["minute"], "MESZ26": ["day"]}}, "KST 08:00"),
+        ({"streams": {ES: ["tick"]}}, '"tick"·"book"'),
+        ({"streams": {ES: ["book", "day"]}}, '"tick"·"book"'),
+        (
+            {"options": {"expiry": "2026-12-10", "strikes": ["750", "765"], "kinds": ["call"]}},
+            "data.options",
+        ),
+    ],
+)
+def test_an_overseas_backtest_refuses_what_overseas_cannot_take_before_nh(
+    serve: Serve, changes: dict[str, Any], reason: str
+) -> None:
+    built = overseas_lab()
+
+    result = run(serve, built.world, args(data=OVERSEAS_DATA | changes, market="overseas"))
+
+    assert result["error"]["code"] == "INVALID_INPUT"
+    assert reason in result["error"]["message"]
+    assert built.nh.requests == []
+    assert built.world.sandbox.jobs == []

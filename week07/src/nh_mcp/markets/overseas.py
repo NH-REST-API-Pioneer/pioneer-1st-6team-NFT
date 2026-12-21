@@ -73,8 +73,9 @@ NO_SUCH_SYMBOL = "ETR029"
 # 한 번에 받는 최대 봉 수(명세 최대). 모의는 더 적게 달라고 해도 기간 전체를 이만큼씩 준다
 # (측정 2026-11-29, req_qty 3에 5행).
 CHART_PAGE_ROWS: dict[Interval, str] = {"minute": "495", "day": "554"}
-# nxt_key를 따라가는 횟수 상한. 1분봉 9,900개다.
-CHART_MAX_PAGES = 20
+# nxt_key를 따라가는 횟수 상한. 백테스트 흐름 하나(MAX_BARS 25,000봉)가 들어가게 52쪽 = 1분봉
+# 25,740개다. NH는 월물의 첫 거래까지 주고 한 쪽에 약 0.15초다(측정 2026-12-10).
+CHART_MAX_PAGES = 52
 CHART_FIRST_KEY = "99999999"
 # 달러, 개별(환산 아님). biz_dt는 빈 값이면 ETR018이라 키를 넣지 않는다(측정 2026-11-28).
 USD_DEPOSIT: JsonObject = {"cur_cd": CURRENCY, "cvs_div": "1"}

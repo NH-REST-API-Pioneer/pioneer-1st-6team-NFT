@@ -102,9 +102,8 @@ DEBATE = Role(
 13. 사용자가 고치자고 하면 고쳐서 다시 돌리고, 5번부터 다시 한다. 결과가 좋아 보이게 하려고
     사용자 몰래 조건을 바꾸지 않는다.
 
-backtest_strategy()는 국내(domestic)만 된다. 시장이 해외(overseas)면 백테스트를 하지 않는다.
-5번 자료의 결과 칸에 "백테스트 없음"이라고 적고 6번부터 같은 순서로 하며, 과거 검증을 하지
-않았다고 알린다. 그때 card.backtest_id는 null이다.
+해외(overseas)도 backtest_strategy로 백테스트한다. 해외는 한 실행의 모든 종목이 "minute" 또는
+"day" 하나만이고, 금액은 결과의 currency(USD)다.
 """,
 )
 

@@ -303,3 +303,25 @@ def test_user_not_on_the_allow_list_gets_no_script(serve: Serve) -> None:
     answers = asyncio.run(get_scripts(serve, "outsider-token"))
 
     assert [a for a in answers.values() if a.get("ok")] == []
+
+
+def test_script_tool_description_names_every_agent(serve: Serve, seen: Seen) -> None:
+    """설명에 이름이 있어야 AI가 "trader 에이전트로"를 이 도구와 잇는다."""
+
+    async def described() -> str:
+        async with serve(World().mcp) as url, Client(url, auth="admin-token") as client:
+            [tool] = [t for t in await client.list_tools() if t.name == "get_script"]
+            return tool.description or ""
+
+    text = asyncio.run(described())
+
+    assert [name for name in seen.prompts if name not in text] == []
+    assert ".claude/agents" in text
+
+
+def test_debate_backtests_overseas_too(seen: Seen) -> None:
+    """M12a: 해외도 백테스트한다. 해외는 한 실행에 "minute" 또는 "day" 하나, 금액은 currency다."""
+    text = seen.texts[("debate", "overseas")]
+
+    assert "백테스트를 하지 않는다" not in text
+    assert missing(text, ("해외(overseas)도 backtest_strategy로 백테스트한다",)) == []

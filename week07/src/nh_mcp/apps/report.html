@@ -95,9 +95,16 @@ const PRICE_HEIGHT = 140;
 const EQUITY_HEIGHT = 110;
 const PAD = { left: 8, right: 72, top: 22, bottom: 6 };
 
-// 금액은 서버가 문자열로 준다. 보여 줄 때만 숫자 모양으로 바꾼다.
+// 금액의 통화. 결과(answer.data.currency)나 차트(chart.currency)가 정하고, 없으면 원이다.
+let currency = "KRW";
+
+// 금액은 서버가 문자열로 준다. 보여 줄 때만 숫자 모양으로 바꾼다. 달러는 "$1,234.5", 음수는 "-$12".
 function amount(text) {
-  return text == null ? "-" : `${won.format(text)}원`;
+  if (text == null) return "-";
+  if (currency !== "USD") return `${won.format(text)}원`;
+  const shown = String(text);
+  const negative = shown.startsWith("-");
+  return `${negative ? "-" : ""}$${won.format(negative ? shown.slice(1) : shown)}`;
 }
 
 function percent(text) {
@@ -346,6 +353,7 @@ async function showCard(card) {
   if (card.backtest_id == null) return;
   const chart = await fetchChart(card.backtest_id);
   if (!chart) return;
+  currency = chart.currency ?? "KRW";
   fillTotals(chart.totals);
   document.getElementById("spark").before(document.getElementById("totals"));
   lastChart = chart;
@@ -364,11 +372,13 @@ async function show(result) {
     await showCard(answer.data.card);
     return;
   }
+  currency = answer.data.currency ?? "KRW";
   fillTotals(answer.data.totals);
   status.hidden = true;
   if (answer.data.backtest_id == null) return;
   const chart = await fetchChart(answer.data.backtest_id);
   if (!chart) return;
+  currency = chart.currency ?? currency;
   lastChart = chart;
   drawChart(chart);
 }

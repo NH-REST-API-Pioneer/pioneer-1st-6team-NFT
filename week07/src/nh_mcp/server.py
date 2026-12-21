@@ -267,7 +267,13 @@ def attach(mcp: FastMCP, wiring: Wiring) -> Parts:
         BacktestService(
             wiring.conn,
             wiring.clock,
-            Sources(queries, products, models, lambda: recorder.store, options),
+            Sources(
+                queries,
+                {"domestic": products, "overseas": abroad},
+                models,
+                lambda: recorder.store,
+                options,
+            ),
             sandbox,
         ),
         limiter,
